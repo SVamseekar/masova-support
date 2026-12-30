@@ -156,3 +156,28 @@ def test_approve_forecast_inserts_manager_action(seeded_db, monkeypatch):
     ).fetchone()
     assert row is not None
     assert row["type"] == "WRITE_FORECAST"
+
+
+def test_approve_price_suggestion_extracts_menu_item_ids_from_items(seeded_db):
+    from masova_agent.runtime.proposal_apply import apply_approved_proposal
+    from masova_agent.services.demo_backend import _connect
+
+    conn = _connect()
+    row = conn.execute("SELECT id, price FROM menu_items LIMIT 1").fetchone()
+    before = float(row["price"])
+    ok = apply_approved_proposal(
+        {
+            "type": "SUGGEST_PRICE_ADJUSTMENT",
+            "store_id": "any",
+            "payload": {
+                "items": [{"menuItemId": row["id"], "itemName": "Pizza"}],
+                "percent": 10,
+                "direction": "discount",
+            },
+        }
+    )
+    assert ok is True
+    after = float(
+        conn.execute("SELECT price FROM menu_items WHERE id=?", (row["id"],)).fetchone()["price"]
+    )
+    assert after == round(before * 0.9, 2)

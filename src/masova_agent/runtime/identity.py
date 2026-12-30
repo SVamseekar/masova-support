@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 
@@ -39,7 +40,10 @@ def require_scope(scope: str):
             raise HTTPException(status_code=503, detail="Agent API keys not configured")
         if not x_agent_api_key:
             raise HTTPException(status_code=401, detail="Missing X-Agent-Api-Key header")
-        match = next((k for k in keys if k.get("key") == x_agent_api_key), None)
+        match = next(
+            (k for k in keys if hmac.compare_digest(str(k.get("key") or ""), x_agent_api_key)),
+            None,
+        )
         if match is None:
             raise HTTPException(status_code=401, detail="Unknown API key")
         scopes = match.get("scopes") or []

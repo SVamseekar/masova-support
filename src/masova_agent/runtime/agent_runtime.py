@@ -281,10 +281,13 @@ class AgentRuntime:
         count_keys = (
             "pos_drafted",
             "campaigns_drafted",
+            "campaigns_created",
             "suggestions_sent",
             "briefs_sent",
+            "notifications_sent",
             "shifts_drafted",
             "forecasts_written",
+            "forecasts",
             "drafts_created",
         )
         count = 0
@@ -292,6 +295,8 @@ class AgentRuntime:
             if isinstance(output.get(k), int) and output[k] > 0:
                 count = output[k]
                 break
+        if count <= 0 and output.get("draftGenerated") is True:
+            count = 1
         if count <= 0:
             return []
         # One manager card — never explode counters (e.g. suggestions_sent=24) into N empty cards.

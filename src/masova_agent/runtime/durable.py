@@ -119,18 +119,25 @@ def get_proposal(proposal_id: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def list_proposals() -> list[dict[str, Any]]:
+def list_proposals_checked() -> tuple[list[dict[str, Any]], bool]:
+    """Return (rows, ok). ok=False signals client unavailable or stream failure."""
     client = get_client()
     if client is None:
-        return []
+        return [], False
     rows: list[dict[str, Any]] = []
     try:
         for snap in client.collection(PROPOSALS).stream():
             rec = _unpack(snap.to_dict() or {})
             if rec and rec.get("proposal_id"):
                 rows.append(rec)
+        return rows, True
     except Exception as e:
         logger.warning("Firestore list_proposals failed: %s", e)
+        return [], False
+
+
+def list_proposals() -> list[dict[str, Any]]:
+    rows, _ = list_proposals_checked()
     return rows
 
 
@@ -150,10 +157,11 @@ def put_run(rec: dict[str, Any], *, doc_id: str) -> bool:
         return False
 
 
-def list_runs() -> list[dict[str, Any]]:
+def list_runs_checked() -> tuple[list[dict[str, Any]], bool]:
+    """Return (rows, ok). ok=False signals client unavailable or stream failure."""
     client = get_client()
     if client is None:
-        return []
+        return [], False
     rows: list[dict[str, Any]] = []
     try:
         for snap in client.collection(RUNS).stream():
@@ -161,6 +169,12 @@ def list_runs() -> list[dict[str, Any]]:
             if rec:
                 rec["_doc_id"] = snap.id
                 rows.append(rec)
+        return rows, True
     except Exception as e:
         logger.warning("Firestore list_runs failed: %s", e)
+        return [], False
+
+
+def list_runs() -> list[dict[str, Any]]:
+    rows, _ = list_runs_checked()
     return rows

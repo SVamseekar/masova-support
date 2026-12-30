@@ -112,7 +112,13 @@ def apply_approved_proposal(proposal: dict[str, Any]) -> bool:
             return True
 
         if ptype == "SUGGEST_PRICE_ADJUSTMENT":
-            item_ids = payload.get("item_ids") or []
+            item_ids = list(payload.get("item_ids") or [])
+            if not item_ids:
+                for it in payload.get("items") or []:
+                    if isinstance(it, dict):
+                        iid = it.get("menuItemId") or it.get("menu_item_id") or it.get("id")
+                        if iid:
+                            item_ids.append(str(iid))
             try:
                 percent = abs(float(payload.get("percent") or 0))
             except (TypeError, ValueError):

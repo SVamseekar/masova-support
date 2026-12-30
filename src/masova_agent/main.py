@@ -6,6 +6,7 @@ Run:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from typing import Any, Optional
 import fastapi
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Body, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -146,8 +147,17 @@ async def rate_limit_middleware(request: Request, call_next):
 
     tier = classify_route_tier(request.url.path, request.method)
     client_host = request.client.host if request.client else "unknown"
-    key = request.headers.get("X-Agent-Api-Key") or request.headers.get(
-        "X-Customer-Token", client_host
+    auth_header = request.headers.get("Authorization")
+    auth_key = (
+        f"auth:{hashlib.sha256(auth_header.encode('utf-8')).hexdigest()[:16]}"
+        if auth_header
+        else None
+    )
+    key = (
+        request.headers.get("X-Agent-Api-Key")
+        or request.headers.get("X-Customer-Token")
+        or auth_key
+        or client_host
     )
     if not check_rate_limit(key, tier):
         return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
@@ -234,7 +244,9 @@ def get_ops_contract():
 
 @app.post("/agent/manager/chat")
 async def manager_chat(
-    request: ManagerChatRequest, credential=Depends(require_scope("chat:manager"))
+    request: ManagerChatRequest,
+    credential=Depends(require_scope("chat:manager")),
+    x_store_id: Optional[str] = Header(default=None, alias="X-Store-Id"),
 ):
     """Gemini Chat for the store manager (text or Gemini voice). Not a customer route."""
     from .agents.manager_chat_agent import run_manager_chat
@@ -249,7 +261,10 @@ async def manager_chat(
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid audio encoding")
     session_id = request.sessionId or request.session_id or str(uuid.uuid4())
-    store_id = await _validate_store_id(request.storeId or request.store_id)
+    # Gateway-attested X-Store-Id and snake_case store_id take precedence over
+    # camelCase storeId so clients cannot spoof storeId through ManagerCopilotProxyFilter.
+    raw_store_id = (x_store_id or "").strip() or request.store_id or request.storeId
+    store_id = await _validate_store_id(raw_store_id)
     try:
         return await run_manager_chat(
             request.message or "",
@@ -259,6 +274,14 @@ async def manager_chat(
             audio_base64=request.audioBase64,
             mime_type=request.mimeType or "audio/webm",
         )
+    except RuntimeError as e:
+        if "LLM_API_KEY_not_configured" in str(e):
+            raise HTTPException(
+                status_code=503,
+                detail="Voice transcription unavailable: LLM API key not configured.",
+            )
+        logger.error("Manager chat error: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Manager chat unavailable. Please try again.")
     except Exception as e:
         logger.error("Manager chat error: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail="Manager chat unavailable. Please try again.")
@@ -383,6 +406,8 @@ async def trigger_dynamic_pricing(body: Optional[dict] = Body(None)):
 class ResolveProposalBody(BaseModel):
     status: str  # APPROVED | REJECTED
     note: Optional[str] = None
+    store_id: Optional[str] = None
+    storeId: Optional[str] = None
 
 
 @app.get("/agent/proposals", dependencies=[Depends(require_scope("read:proposals"))])
@@ -426,7 +451,12 @@ async def list_action_proposals(
     "/agent/proposals/{proposal_id}/resolve",
     dependencies=[Depends(require_scope("resolve:proposals"))],
 )
-async def resolve_action_proposal(proposal_id: str, body: ResolveProposalBody):
+async def resolve_action_proposal(
+    proposal_id: str,
+    body: ResolveProposalBody,
+    x_store_id: Optional[str] = Header(default=None, alias="X-Store-Id"),
+    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+):
     from .runtime import proposal_store
     from .runtime.proposal_apply import apply_approved_proposal, apply_rejected_proposal
 
@@ -438,8 +468,23 @@ async def resolve_action_proposal(proposal_id: str, body: ResolveProposalBody):
             "Client can only resolve APPROVED or REJECTED.",
         )
 
+    existing = proposal_store.get_proposal(proposal_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="proposal not found")
+
+    caller_store_id = (x_store_id or "").strip() or body.store_id or body.storeId
+    proposal_store_id = existing.get("store_id")
+    if caller_store_id and proposal_store_id and str(proposal_store_id) != str(caller_store_id):
+        raise HTTPException(status_code=403, detail="Proposal belongs to another store")
+
+    resolved_by = (x_user_id or "").strip() or None
     try:
-        rec = proposal_store.resolve_proposal(proposal_id, status_upper, note=body.note or "")
+        rec = proposal_store.resolve_proposal(
+            proposal_id,
+            status_upper,
+            note=body.note or "",
+            resolved_by=resolved_by,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not rec:

@@ -133,7 +133,7 @@ async def _embed_search(
         return None
     try:
         client = make_genai_client()
-        model = os.getenv("OPS_EMBED_MODEL", "text-embedding-004")
+        model = os.getenv("OPS_EMBED_MODEL", "gemini-embedding-001")
         q_emb = await asyncio.to_thread(client.models.embed_content, model=model, contents=query)
         q_vec = list(getattr(q_emb, "embeddings", [None])[0].values)
         nq = math.sqrt(sum(a * a for a in q_vec)) or 1.0

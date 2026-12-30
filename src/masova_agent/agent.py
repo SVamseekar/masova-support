@@ -218,7 +218,7 @@ async def send_message_async(
 
     from .runtime.guardrails import redact_pii
 
-    input_screen = screen_input(message)
+    input_screen = screen_input(message, block_contact_exfil=False)
     if not input_screen.allowed:
         logger.warning(
             "chat input blocked by guardrail: agent=%s trigger=%s reason=%s",

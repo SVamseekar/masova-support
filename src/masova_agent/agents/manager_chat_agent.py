@@ -14,6 +14,18 @@ logger = logging.getLogger(__name__)
 # Process-local multi-turn buffer when Redis is down (Cloud Run single instance).
 _MANAGER_TURNS: dict[str, list[dict[str, str]]] = {}
 _MAX_MANAGER_TURNS = 10
+_REDIS_SERVICES: dict[str, Any] = {}
+
+
+def _get_redis_session_service(url: str) -> Any:
+    """Reuse one RedisSessionService per REDIS_URL instead of reconnecting twice per turn."""
+    svc = _REDIS_SERVICES.get(url)
+    if svc is None:
+        from ..core.redis_session_service import RedisSessionService
+
+        svc = RedisSessionService(url)
+        _REDIS_SERVICES[url] = svc
+    return svc
 
 
 def _history_for_session(session_id: str) -> list[dict[str, str]]:
@@ -35,11 +47,10 @@ async def _load_session_history(session_id: str) -> list[dict[str, str]]:
         return _history_for_session(sid)
     try:
         import os
-        from ..core.redis_session_service import RedisSessionService
 
         url = os.getenv("REDIS_URL", "")
         if url:
-            svc = RedisSessionService(url)
+            svc = _get_redis_session_service(url)
             if getattr(svc, "_use_redis", False):
                 sess = await svc.get_session(
                     app_name="manager_chat", user_id="manager", session_id=sid
@@ -64,12 +75,11 @@ async def _persist_session_turns(session_id: str, user_text: str, assistant_text
         return
     try:
         import os
-        from ..core.redis_session_service import RedisSessionService
 
         url = os.getenv("REDIS_URL", "")
         if not url:
             return
-        svc = RedisSessionService(url)
+        svc = _get_redis_session_service(url)
         if not getattr(svc, "_use_redis", False):
             return
         # Ensure session exists then append

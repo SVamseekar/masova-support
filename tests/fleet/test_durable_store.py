@@ -132,3 +132,53 @@ def test_run_record_persists(monkeypatch):
     monkeypatch.setattr(durable, "get_client", lambda: fake)
     rows = run_store.list_runs(agent="demand_forecast")
     assert any(r.get("run_id") == "r1" for r in rows)
+
+
+def test_firestore_transient_read_error_does_not_wipe_cached_proposals(monkeypatch):
+    monkeypatch.setenv("DURABLE_STORE", "firestore")
+    fake = _FakeClient()
+    durable.reset_client_for_tests()
+    proposal_store.clear_for_tests()
+    monkeypatch.setattr(durable, "get_client", lambda: fake)
+
+    p = ActionProposal(
+        type="DRAFT_PURCHASE_ORDER",
+        store_id="STORE1",
+        summary="PO",
+        rationale="low stock",
+        agent="inventory_reorder",
+    )
+    proposal_store.save_proposal(p)
+
+    # Simulate TTL expiry + transient stream failure
+    proposal_store._fs_loaded_at = 0.0
+
+    class _FailingClient:
+        def collection(self, _name):
+            class _Coll:
+                def stream(self):
+                    raise RuntimeError("transient firestore error")
+
+            return _Coll()
+
+    monkeypatch.setattr(durable, "get_client", lambda: _FailingClient())
+    listed = proposal_store.list_proposals(store_id="STORE1", status="PENDING")
+    assert any(r["proposal_id"] == p.proposal_id for r in listed)
+
+
+def test_firestore_transient_run_read_error_does_not_fork_chain(monkeypatch):
+    monkeypatch.setenv("DURABLE_STORE", "firestore")
+    run_store.clear_for_tests()
+
+    class _FailingClient:
+        def collection(self, _name):
+            class _Coll:
+                def stream(self):
+                    raise RuntimeError("transient firestore error")
+
+            return _Coll()
+
+    monkeypatch.setattr(durable, "get_client", lambda: _FailingClient())
+    assert run_store.list_runs() == []
+    # Must NOT have latched _loaded=True on failed read
+    assert run_store._loaded is False

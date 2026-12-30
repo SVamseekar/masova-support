@@ -166,16 +166,22 @@ async def _rule_draft_review_response(review_data: Dict[str, Any]) -> Dict[str, 
         )
 
         try:
+            import asyncio
             from ..utils.config import get_config
-            from ..runtime.ops_llm import make_genai_client
+            from ..runtime.ops_llm import make_genai_client, ops_prefer_llm
 
+            if not ops_prefer_llm():
+                raise RuntimeError("ops_prefer_llm_disabled")
             config = get_config()
             genai_client = make_genai_client(config.google_api_key or None)
-            response = genai_client.models.generate_content(
-                model=config.llm_model or "gemini-3.5-flash",
+            response = await asyncio.to_thread(
+                genai_client.models.generate_content,
+                model=config.llm_model or "gemini-2.5-flash",
                 contents=prompt,
             )
-            draft_response_text = response.text.strip()
+            draft_response_text = (getattr(response, "text", None) or "").strip()
+            if not draft_response_text:
+                raise RuntimeError("empty_response")
         except Exception as e:
             logger.warning("Gemini call failed (%s), falling back to rule-based response", e)
             draft_response_text = _rule_based_response(review_text, rating, items_str, keywords)

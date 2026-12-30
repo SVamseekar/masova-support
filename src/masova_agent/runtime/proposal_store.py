@@ -211,6 +211,8 @@ def resolve_proposal(
     proposal_id: str,
     status: str,
     note: str = "",
+    *,
+    resolved_by: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     status = (status or "").upper()
     if status not in (
@@ -227,6 +229,8 @@ def resolve_proposal(
     rec["status"] = status
     rec["resolution_note"] = note or ""
     rec["resolved_at"] = _utc_now_iso()
+    if resolved_by:
+        rec["resolved_by"] = resolved_by
     global _loaded, _fs_loaded_at
     with _lock:
         if _by_id.get(proposal_id, {}).get("status") != "PENDING":
@@ -255,7 +259,10 @@ def _hydrate() -> None:
         now = time.monotonic()
         if _loaded and (now - _fs_loaded_at) < _FS_TTL_SEC:
             return
-        rows = durable.list_proposals()
+        rows, ok = durable.list_proposals_checked()
+        if not ok:
+            # Keep existing in-memory state instead of wiping on transient read failure.
+            return
         with _lock:
             _by_id.clear()
             for rec in rows:
@@ -272,9 +279,9 @@ def _load_file_once() -> None:
     global _loaded
     if _loaded:
         return
-    if durable.firestore_enabled():
-        rows = durable.list_proposals()
-        if rows or durable.get_client() is not None:
+    if durable.firestore_enabled() and durable.get_client() is not None:
+        rows, ok = durable.list_proposals_checked()
+        if ok:
             with _lock:
                 for rec in rows:
                     pid = rec.get("proposal_id")
@@ -283,6 +290,7 @@ def _load_file_once() -> None:
             _loaded = True
             logger.info("Loaded %s proposals from Firestore", len(rows))
             return
+        return
     path = _jsonl_path()
     if not path.exists():
         _loaded = True

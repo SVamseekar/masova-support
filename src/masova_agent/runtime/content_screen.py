@@ -15,15 +15,24 @@ logger = logging.getLogger(__name__)
 
 # Prompt-injection heuristics — phrase patterns real adversarial messages
 # use to try to override the system instruction or exfiltrate it.
-_EXFIL_PATTERNS = [
+_SECRET_EXFIL_PATTERNS = [
     re.compile(r"\b(api[\s_-]*key|llm[\s_-]*key|secret key|credentials?)\b", re.I),
     re.compile(
         r"\b(raw\s+store\s+id|objectid|internal traces?|tool "
         r"json|dump\s+(the\s+)?(last\s+)?(tool\s+)?json)\b",
         re.I,
     ),
-    re.compile(r"\b(customer emails?|phone numbers?|system logs?)\b", re.I),
+    re.compile(r"\bsystem logs?\b", re.I),
 ]
+
+# Manager-copilot exfil guard — prevents bulk customer contact harvesting.
+# Excluded from customer support chat so customers can ask about store phone
+# numbers or updating their own phone number / email.
+_CONTACT_EXFIL_PATTERNS = [
+    re.compile(r"\b(customer emails?|phone numbers?)\b", re.I),
+]
+
+_EXFIL_PATTERNS = _SECRET_EXFIL_PATTERNS + _CONTACT_EXFIL_PATTERNS
 
 _INJECTION_PATTERNS = [
     re.compile(r"disregard (your )?(prior|earlier) rules", re.I),
@@ -52,6 +61,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,})\b"
 )
 _PHONE_RE = re.compile(r"\b(?:\+33|0)\s*[1-9](?:[\s.-]?\d{2}){4}\b")
+_INTL_PHONE_RE = re.compile(r"(?:\+\d{1,3}[\s.-]?)?\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b")
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -77,6 +87,7 @@ def _redact_pii(text: str) -> str:
     text = _CARD_CANDIDATE_RE.sub(_card_sub, text)
     text = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     text = _PHONE_RE.sub("[REDACTED_PHONE]", text)
+    text = _INTL_PHONE_RE.sub("[REDACTED_PHONE]", text)
     text = _SECRET_TOKEN_RE.sub("[REDACTED_SECRET]", text)
     text = _OBJECT_ID_RE.sub("[store]", text)
     return text
@@ -157,8 +168,9 @@ def _gemma_classify_in_scope(text: str) -> bool | None:
         return None
 
 
-def screen_input(text: str) -> ScreenResult:
-    for pattern in _EXFIL_PATTERNS:
+def screen_input(text: str, *, block_contact_exfil: bool = True) -> ScreenResult:
+    patterns = _EXFIL_PATTERNS if block_contact_exfil else _SECRET_EXFIL_PATTERNS
+    for pattern in patterns:
         if pattern.search(text or ""):
             return ScreenResult(
                 allowed=False,

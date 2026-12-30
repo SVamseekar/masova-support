@@ -46,12 +46,13 @@ def _data_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "data" / "runs"
 
 
-_RUNS_PATH = os.getenv("RUN_STORE_PATH")
+_RUNS_PATH: Optional[str] = None
 
 
 def _jsonl_path() -> Path:
-    if _RUNS_PATH:
-        return Path(_RUNS_PATH)
+    override = _RUNS_PATH or os.getenv("RUN_STORE_PATH")
+    if override:
+        return Path(override)
     return _data_dir() / "runs.jsonl"
 
 
@@ -246,32 +247,35 @@ def _load_file_once() -> None:
     global _loaded, _last_hash
     if _loaded:
         return
-    if durable.firestore_enabled():
-        rows = durable.list_runs()
-        if rows or durable.get_client() is not None:
-            rows.sort(
-                key=lambda r: (
-                    int(r.get("chain_seq") or 0),
-                    str(r.get("at") or r.get("timestamp") or ""),
-                )
-            )
-            tip = "genesis"
-            with _lock:
-                _all_records.clear()
-                _by_agent.clear()
-                for row in rows:
-                    agent = row.get("agent")
-                    if not agent:
-                        continue
-                    _by_agent[str(agent)] = row
-                    _all_records.append(row)
-                    rh = row.get("record_hash")
-                    if isinstance(rh, str) and rh:
-                        tip = rh
-                _last_hash = tip
-            _loaded = True
-            logger.info("Loaded %s run records from Firestore", len(_all_records))
+    if durable.firestore_enabled() and durable.get_client() is not None:
+        rows, ok = durable.list_runs_checked()
+        if not ok:
+            # Never latch _loaded=True with _last_hash="genesis" on transient read
+            # failures, or the next record_run would fork the Firestore hash chain.
             return
+        rows.sort(
+            key=lambda r: (
+                int(r.get("chain_seq") or 0),
+                str(r.get("at") or r.get("timestamp") or ""),
+            )
+        )
+        tip = "genesis"
+        with _lock:
+            _all_records.clear()
+            _by_agent.clear()
+            for row in rows:
+                agent = row.get("agent")
+                if not agent:
+                    continue
+                _by_agent[str(agent)] = row
+                _all_records.append(row)
+                rh = row.get("record_hash")
+                if isinstance(rh, str) and rh:
+                    tip = rh
+            _last_hash = tip
+        _loaded = True
+        logger.info("Loaded %s run records from Firestore", len(_all_records))
+        return
     path = _jsonl_path()
     if not path.exists():
         _loaded = True

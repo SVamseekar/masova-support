@@ -240,6 +240,9 @@ async def _rule_run_dynamic_pricing(scope_store_id: Optional[str] = None) -> Dic
                         "recent_orders_30m": recent_count,
                         "message": message,
                         "items": line_items,
+                        "item_ids": [
+                            str(row["menuItemId"]) for row in line_items if row.get("menuItemId")
+                        ],
                     },
                     evidence=[
                         {
