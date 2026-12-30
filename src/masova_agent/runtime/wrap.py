@@ -23,6 +23,7 @@ AGENT_ALLOWLISTS: dict[str, list[str]] = {
     "demand_forecast": [
         "list_stores",
         "read_order_metrics",
+        "get_forecast_snippet",
         "compute_wma_forecast",
         "write_forecast",
         "notify_managers",
@@ -77,30 +78,21 @@ AGENT_ALLOWLISTS: dict[str, list[str]] = {
         "suggest_price_adjustment",
         "notify_managers",
     ],
+    # Bound to MANAGER_TOOLS at import (Lane A stub + Lane B copilot tools).
     "manager_chat": [
         "list_stores",
-        "list_low_stock",
-        "count_active_orders",
-        "count_recent_orders",
-        "get_forecast_snippet",
-        "get_top_items",
-        "compute_pricing_signal",
-        "get_order_context",
-        "read_kitchen_metrics",
-        "read_order_metrics",
-        "notify_managers",
-        "run_demand_forecast",
         "run_inventory_reorder",
-        "run_churn_prevention",
-        "run_shift_optimisation",
-        "run_kitchen_coach",
-        "run_dynamic_pricing",
-        "run_review_response",
-        "list_manager_proposals",
-        "resolve_manager_proposal",
-        "search_ops_manual",
     ],
 }
+
+
+def _bind_manager_chat_allowlist() -> None:
+    from ..agents.manager_chat_agent import MANAGER_TOOLS
+
+    AGENT_ALLOWLISTS["manager_chat"] = list(MANAGER_TOOLS)
+
+
+_bind_manager_chat_allowlist()
 
 
 async def run_ops_agent(
@@ -162,6 +154,7 @@ async def run_ops_agent(
         "summary": result.summary,
         "status": result.status,
         "tools_used": list(result.tools_used),
+        "reasoning_trace": [s.to_dict() for s in result.reasoning_trace],
         "rationale": rationale or "",
     }
     return payload

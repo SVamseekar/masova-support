@@ -448,6 +448,7 @@ class TestDynamicPricingAgent:
                 _resp(200, {"totalElements": 20}),  # active orders — overloaded
                 _resp(200, {"totalElements": 5}),  # recent 30min
                 _resp(200, {"topItems": top_items}),  # top items
+                _resp(200, top_items),  # menu price lookup
                 _resp(200, {"content": _managers()}),
             ]
         )

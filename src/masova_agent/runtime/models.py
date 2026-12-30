@@ -35,8 +35,38 @@ class ToolRisk:
     description: str = ""
 
 
+@dataclass
+class ToolCallStep:
+    """One recorded tool invocation within an agent run's reasoning chain."""
+
+    index: int
+    tool_name: str
+    args: dict[str, Any]
+    result_status: str  # "ok" | "error"
+    result_summary: str  # truncated (500 char), redacted repr of the tool's actual return value
+    duration_ms: float
+    at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "tool_name": self.tool_name,
+            "args": self.args,
+            "result_status": self.result_status,
+            "result_summary": self.result_summary,
+            "duration_ms": round(self.duration_ms, 2),
+            "at": self.at,
+        }
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _seal_payload(type_: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from .ops_contract import seal_proposal_payload
+
+    return seal_proposal_payload(type_, payload)
 
 
 @dataclass
@@ -54,6 +84,7 @@ class ActionProposal:
     rationale: str
     risk: RiskTier = RiskTier.PROPOSE
     payload: dict[str, Any] = field(default_factory=dict)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
     requires_approval: bool = True
     proposal_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     agent: str = ""
@@ -89,7 +120,11 @@ class ActionProposal:
             "summary": str(item.get("summary") or ""),
             "rationale": str(item.get("rationale") or ""),
             "risk": risk if isinstance(risk, RiskTier) else RiskTier.PROPOSE,
-            "payload": dict(item.get("payload") or {}),
+            "payload": _seal_payload(
+                str(item.get("type", "UNKNOWN")),
+                dict(item.get("payload") or {}),
+            ),
+            "evidence": [dict(e) for e in (item.get("evidence") or []) if isinstance(e, dict)],
             "requires_approval": bool(item.get("requires_approval", True)),
             "agent": str(item.get("agent") or agent or ""),
             "status": status if isinstance(status, ProposalStatus) else ProposalStatus.PENDING,
@@ -130,6 +165,7 @@ class AgentRunRequest:
     llm_runner: Optional[LlmRunnerFn] = None
     max_tool_calls: int = 12
     prefer_llm: bool = True
+    run_id: Optional[str] = None
 
 
 @dataclass
@@ -144,6 +180,7 @@ class AgentRunResult:
     summary: str = ""
     proposals: list[ActionProposal] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
+    reasoning_trace: list["ToolCallStep"] = field(default_factory=list)
     output: dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
     latency_ms: float = 0.0
@@ -160,6 +197,7 @@ class AgentRunResult:
             "summary": self.summary,
             "proposals": [p.to_dict() for p in self.proposals],
             "tools_used": self.tools_used,
+            "reasoning_trace": [s.to_dict() for s in self.reasoning_trace],
             "output": self.output,
             "error": self.error,
             "latency_ms": self.latency_ms,

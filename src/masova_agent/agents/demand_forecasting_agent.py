@@ -10,26 +10,23 @@ import httpx
 import logging
 from datetime import datetime, timedelta
 from collections import defaultdict
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 logger = logging.getLogger(__name__)
-
-
-def _get_config():
-    """Lazy import config to avoid circular imports."""
-    from ..utils.config import get_config
-
-    return get_config()
 
 
 DEMAND_INSTRUCTION = """You are MaSoVa Demand Forecast Agent (ops).
 
 Source of truth for ALL numeric forecasts is the COMPUTE tool compute_wma_forecast
-using series from read_order_metrics / order history tools. You may only summarize
-anomalies and call write_forecast / notify_managers with those tool numbers.
+using the numeric `series` array from read_order_metrics (daily order counts,
+oldest first). You may also call get_forecast_snippet for already-written
+forecast rows. You may only summarize anomalies and call write_forecast /
+notify_managers with those tool numbers.
 
-Never invent stock, order counts, or forecast values. If tools return empty series,
-report no forecast — do not guess.
+Never invent stock, order counts, or forecast values. If read_order_metrics.series
+is empty, call compute_wma_forecast with store_id so it loads daily counts, then
+try get_forecast_snippet. Only report "missing historical data" if series, WMA,
+AND get_forecast_snippet are all empty.
 """
 
 
@@ -43,54 +40,66 @@ def _demand_llm_runner():
     )
 
 
-async def run_demand_forecast():
+async def run_demand_forecast(store_id: Optional[str] = None):
     """Public entry — runtime with optional LLM summarize loop + rule fallback."""
     from ..runtime.wrap import run_ops_agent
     from ..runtime.ops_llm import ops_prefer_llm
+    from ..services.demo_backend import demo_focus_store_id, demo_mode
+
+    if not store_id and demo_mode():
+        store_id = demo_focus_store_id()
+
+    async def _fallback():
+        return await _rule_run_demand_forecast(scope_store_id=store_id)
 
     prefer = ops_prefer_llm()
     return await run_ops_agent(
         "demand_forecast",
         "scheduled",
-        _rule_run_demand_forecast,
+        _fallback,
+        store_id=store_id,
         goal="Compute WMA demand forecasts and write daily_forecast records",
+        context={"store_id": store_id} if store_id else {},
         llm_runner=_demand_llm_runner() if prefer else None,
         prefer_llm=prefer,
     )
 
 
-async def _rule_run_demand_forecast() -> Dict[str, Any]:
+async def _rule_run_demand_forecast(scope_store_id: Optional[str] = None) -> Dict[str, Any]:
     """Main entry point — called by APScheduler nightly at 2am."""
-    config = _get_config()
-    backend_url = config.backend_url
-    agent_token = config.agent_token
+    from ..tools.ops_http import agent_token, get_json, post_json, unwrap_list
 
-    if not agent_token:
+    if not agent_token():
         logger.warning("AGENT_TOKEN not set — demand forecast skipped")
         return {"error": "AGENT_TOKEN not configured"}
 
-    headers = {"Authorization": f"Bearer {agent_token}", "Content-Type": "application/json"}
-
     async with httpx.AsyncClient(timeout=30.0) as client:
-        stores_res = await client.get(f"{backend_url}/api/stores", headers=headers)
-        if stores_res.status_code != 200:
-            logger.error("Failed to fetch stores: %s", stores_res.text)
+        stores_status, stores = await get_json(client, "/api/stores")
+        if stores_status != 200:
+            logger.error("Failed to fetch stores: HTTP %s", stores_status)
             return {"error": "Could not fetch stores"}
 
-        stores = stores_res.json()
-        store_ids = [
-            s["id"] for s in ((stores if isinstance(stores, list) else stores.get("content") or []))
-        ]
+        from ..tools.ops_http import focus_store_list
+        from ..services.demo_backend import demo_focus_store_id, demo_mode
 
+        store_rows = [s for s in unwrap_list(stores) if isinstance(s, dict)]
+        scope = scope_store_id or (demo_focus_store_id() if demo_mode() else None)
+        store_rows = focus_store_list(store_rows, scope)
+        store_ids = [s["id"] for s in store_rows if s.get("id")]
+
+        proposals: list[dict] = []
         total_forecasts = 0
         for store_id in store_ids:
-            count = await _forecast_for_store(client, backend_url, headers, store_id)
+            count = await _forecast_for_store(
+                client, store_id, get_json, post_json, unwrap_list, proposals
+            )
             total_forecasts += count
 
     logger.info(
         "Demand forecast complete: %d forecasts for %d stores", total_forecasts, len(store_ids)
     )
     return {
+        "proposals": proposals,
         "forecasts": total_forecasts,
         "stores": len(store_ids),
         "generated_at": datetime.now().isoformat(),
@@ -99,24 +108,25 @@ async def _rule_run_demand_forecast() -> Dict[str, Any]:
 
 async def _forecast_for_store(
     client: httpx.AsyncClient,
-    backend_url: str,
-    headers: dict,
     store_id: str,
+    get_json,
+    post_json,
+    unwrap_list,
+    proposals,
 ) -> int:
     """Generate demand forecasts for a single store. Returns count of forecasts written."""
     since = (datetime.now() - timedelta(days=90)).isoformat()
-    orders_res = await client.get(
-        f"{backend_url}/api/orders",
+    orders_status, orders = await get_json(
+        client,
+        "/api/orders",
         params={"storeId": store_id, "from": since, "status": "DELIVERED,COMPLETED,SERVED"},
-        headers=headers,
     )
 
-    if orders_res.status_code != 200:
+    if orders_status != 200:
         logger.warning("Failed to fetch orders for store %s", store_id)
         return 0
 
-    orders = orders_res.json()
-    orders_list = orders if isinstance(orders, list) else orders.get("content") or []
+    orders_list = unwrap_list(orders)
     if not orders_list:
         return 0
 
@@ -145,6 +155,7 @@ async def _forecast_for_store(
     forecast_date = tomorrow.strftime("%Y-%m-%d")
 
     forecasts_written = 0
+    forecast_rows = []
 
     for menu_item_id, day_hour_data in history.items():
         hour_data = day_hour_data.get(tomorrow_dow, {})
@@ -162,7 +173,6 @@ async def _forecast_for_store(
             predicted_qty = round(weighted_sum / weight_total, 2)
 
             forecast_payload = {
-                "storeId": store_id,
                 "date": forecast_date,
                 "menuItemId": menu_item_id,
                 "hourSlot": hour,
@@ -172,8 +182,38 @@ async def _forecast_for_store(
                 "agentVersion": "2.0",
             }
 
-            # No Java write endpoint exists; keep the computed row locally.
-            _ = forecast_payload
-            forecasts_written += 1
+            forecast_rows.append(forecast_payload)
+
+    from ..services.demo_backend import demo_mode
+
+    if forecast_rows and not demo_mode():
+        proposals.append(
+            {
+                "agent": "demand_forecast",
+                "store_id": store_id,
+                "type": "WRITE_FORECAST",
+                "summary": f"Forecast for {len(forecast_rows)} slots",
+                "payload": {"forecasts": forecast_rows, "count": len(forecast_rows)},
+            }
+        )
+        return len(forecast_rows)
+    if forecast_rows:
+        write_status, write_body = await post_json(
+            client,
+            "/api/analytics/forecast",
+            {
+                "storeId": store_id,
+                "forecasts": forecast_rows,
+                "generatedBy": "demand_forecast_agent",
+            },
+        )
+        if write_status in (200, 201):
+            forecasts_written = len(forecast_rows)
+        else:
+            logger.warning(
+                "Failed to write forecasts for store %s: %s",
+                store_id,
+                str(write_body)[:100],
+            )
 
     return forecasts_written

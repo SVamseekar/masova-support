@@ -3,31 +3,24 @@ Agent 6: Shift Optimisation
 Schedule: Sundays at 8pm IST (for coming week)
 Input: Agent 2 demand forecast for next week + existing shifts + staff pool
 Output: Draft shifts for the coming week (status=DRAFT) — manager reviews + confirms
-Uses: GET /api/analytics/forecast, GET /api/users, GET /api/shifts, POST /api/shifts/bulk
+Uses: GET /api/bi?type=demand-forecast, GET /api/users, POST /api/shifts/bulk
 """
 
 import httpx
 import logging
 from datetime import datetime, timedelta
-from typing import Dict, Any, List, TypedDict
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 # Roles that count as kitchen/service staff for scheduling
 SCHEDULABLE_ROLES = {"KITCHEN_STAFF", "CASHIER", "DRIVER"}
 
-
-class ShiftSlot(TypedDict):
-    name: str
-    startHour: int
-    endHour: int
-
-
-# Shift slots (IST, 24h)
-SHIFT_SLOTS: List[ShiftSlot] = [
-    {"name": "Morning", "startHour": 8, "endHour": 14},
-    {"name": "Afternoon", "startHour": 14, "endHour": 20},
-    {"name": "Evening", "startHour": 20, "endHour": 24},
+# Shift slots match seeded roster windows (store hours 09:00–22:00, evening to 23:00).
+SHIFT_SLOTS: list[dict[str, Any]] = [
+    {"name": "Morning", "startHour": 9, "endHour": 16},
+    {"name": "Mid", "startHour": 11, "endHour": 19},
+    {"name": "Evening", "startHour": 16, "endHour": 23},
 ]
 
 # Forecast demand threshold to trigger an extra staff slot
@@ -36,7 +29,9 @@ HIGH_DEMAND_THRESHOLD = 15  # predicted orders/hour
 
 SHIFT_INSTRUCTION = """You are MaSoVa Shift Optimisation Agent (ops).
 Use read_staff_slots and get_forecast_snippet. Draft bulk shifts with create_draft_shifts
-(status DRAFT only). notify_managers with rationale. Never confirm shifts as final.
+(status DRAFT only). Copy each employee's id, name, and role from read_staff_slots —
+never invent names. Use only these windows: Morning 09:00-16:00, Mid 11:00-19:00,
+Evening 16:00-23:00. notify_managers with rationale. Never confirm shifts as final.
 """
 
 
@@ -50,35 +45,50 @@ def _shift_llm_runner():
     )
 
 
-async def run_shift_optimisation():
+async def run_shift_optimisation(store_id: Optional[str] = None):
     """Public entry — LLM tool loop + rule fallback."""
     from ..runtime.wrap import run_ops_agent
     from ..runtime.ops_llm import ops_prefer_llm
+    from ..services.demo_backend import demo_focus_store_id, demo_mode
+
+    if not store_id and demo_mode():
+        store_id = demo_focus_store_id()
+
+    async def _fallback():
+        return await _rule_run_shift_optimisation(scope_store_id=store_id)
 
     prefer = ops_prefer_llm()
     return await run_ops_agent(
         "shift_optimisation",
         "scheduled",
-        _rule_run_shift_optimisation,
+        _fallback,
+        store_id=store_id,
         goal="Draft next week's shift roster from demand forecast",
+        context={"store_id": store_id} if store_id else {},
         llm_runner=_shift_llm_runner() if prefer else None,
         prefer_llm=prefer,
     )
 
 
-async def _rule_run_shift_optimisation() -> Dict[str, Any]:
+async def _rule_run_shift_optimisation(scope_store_id: Optional[str] = None) -> Dict[Any, Any]:
     """Draft next week's shift schedule based on demand forecast."""
-    from ..utils.config import get_config
+    from ..tools.ops_http import agent_token, post_json
 
-    config = get_config()
-    backend_url = config.backend_url
-    headers = {"Authorization": f"Bearer {config.agent_token}", "Content-Type": "application/json"}
+    if not agent_token():
+        logger.warning("AGENT_TOKEN not set — shift optimisation skipped")
+        return {"error": "AGENT_TOKEN not configured"}
 
     shifts_drafted = 0
     stores_processed = 0
+    drafted_rows: List[Dict[str, Any]] = []
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        stores = await _get_stores(client, backend_url, headers)
+        stores = await _get_stores(client)
+        from ..tools.ops_http import focus_store_list
+        from ..services.demo_backend import demo_focus_store_id, demo_mode
+
+        scope = scope_store_id or (demo_focus_store_id() if demo_mode() else None)
+        stores = focus_store_list(stores, scope)
         if not stores:
             logger.warning("Shift Optimisation: no stores found")
             return {"status": "no_stores", "shifts_drafted": 0}
@@ -94,14 +104,12 @@ async def _rule_run_shift_optimisation() -> Dict[str, Any]:
             store_id = store["id"]
 
             # Get available staff for this store
-            staff = await _get_staff(client, backend_url, headers, store_id)
+            staff = await _get_staff(client, store_id)
             if not staff:
                 continue
 
             # Get demand forecast for next week (7 days)
-            forecast = await _get_weekly_forecast(
-                client, backend_url, headers, store_id, week_start
-            )
+            forecast = await _get_weekly_forecast(client, store_id, week_start)
 
             # Build draft shifts
             draft_shifts = _build_draft_shifts(store_id, staff, forecast, week_start)
@@ -109,19 +117,18 @@ async def _rule_run_shift_optimisation() -> Dict[str, Any]:
                 continue
 
             # POST bulk draft shifts
-            res = await client.post(
-                f"{backend_url}/api/shifts/bulk",
-                json=draft_shifts,
-                headers=headers,
+            status, body = await post_json(
+                client,
+                "/api/shifts/bulk",
+                {"storeId": store_id, "shifts": draft_shifts, "status": "DRAFT"},
             )
 
-            if res.status_code in (200, 201):
+            if status in (200, 201):
                 shifts_drafted += len(draft_shifts)
                 stores_processed += 1
+                drafted_rows.extend(draft_shifts)
                 await _notify_managers(
                     client,
-                    backend_url,
-                    headers,
                     store_id,
                     f"Shift schedule for next week ({week_start.strftime('%d %b')} – "
                     f"{(week_start + timedelta(days=6)).strftime('%d %b')}) has been drafted "
@@ -130,7 +137,7 @@ async def _rule_run_shift_optimisation() -> Dict[str, Any]:
                 logger.info("Drafted %d shifts for store %s", len(draft_shifts), store_id)
             else:
                 logger.warning(
-                    "Failed to post bulk shifts for store %s: %s", store_id, res.text[:120]
+                    "Failed to post bulk shifts for store %s: %s", store_id, str(body)[:120]
                 )
 
     logger.info(
@@ -138,11 +145,52 @@ async def _rule_run_shift_optimisation() -> Dict[str, Any]:
         shifts_drafted,
         stores_processed,
     )
+    week_label = (
+        f"{week_start.strftime('%d %b')} – {(week_start + timedelta(days=6)).strftime('%d %b')}"
+    )
+    proposals: List[Dict[str, Any]] = []
+    if drafted_rows:
+        from ..runtime.models import ActionProposal
+
+        focus_id = drafted_rows[0].get("storeId") or scope or ""
+        line_items = _shift_line_items(drafted_rows)
+        proposals.append(
+            ActionProposal(
+                type="DRAFT_SHIFT_ROSTER",
+                store_id=str(focus_id),
+                summary=f"Draft roster · {len(drafted_rows)} slots · {week_label}",
+                rationale=(
+                    f"Next week ({week_label}) drafted from "
+                    "forecast demand and the store staff pool. "
+                    "Confirm to publish these DRAFT shifts."
+                ),
+                payload={
+                    "week_start": week_start.strftime("%Y-%m-%d"),
+                    "shift_count": len(drafted_rows),
+                    "items": line_items,
+                    "message": (
+                        f"{len(drafted_rows)} draft slots for {week_label}. "
+                        "Approve to confirm the roster."
+                    ),
+                },
+                evidence=[
+                    {
+                        "tool": "create_draft_shifts",
+                        "row_id": str(focus_id),
+                        "field": "shift_count",
+                        "value": len(drafted_rows),
+                    }
+                ],
+                requires_approval=True,
+                agent="shift_optimisation",
+            ).to_dict()
+        )
     return {
         "status": "ok",
         "week_start": week_start.strftime("%Y-%m-%d"),
         "shifts_drafted": shifts_drafted,
         "stores_processed": stores_processed,
+        "proposals": proposals,
     }
 
 
@@ -151,46 +199,57 @@ async def _rule_run_shift_optimisation() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def _get_stores(client, backend_url, headers) -> List[Dict]:
-    res = await client.get(f"{backend_url}/api/stores", headers=headers)
-    if res.status_code != 200:
+async def _get_stores(client) -> List[Dict]:
+    from ..tools.ops_http import get_json, unwrap_list
+
+    status, data = await get_json(client, "/api/stores")
+    if status != 200:
         return []
-    data = res.json()
-    if isinstance(data, list):
-        return data
-    return data.get("content") or []
+    return unwrap_list(data)
 
 
-async def _get_staff(client, backend_url, headers, store_id: str) -> List[Dict]:
-    res = await client.get(
-        f"{backend_url}/api/users?storeId={store_id}&available=true",
-        headers=headers,
+async def _get_staff(client, store_id: str) -> List[Dict]:
+    from ..tools.ops_http import get_json, unwrap_list
+
+    status, data = await get_json(
+        client,
+        "/api/users",
+        params={"storeId": store_id, "available": "true"},
     )
-    if res.status_code != 200:
+    if status != 200:
         return []
-    from . import _unwrap
+    all_users = unwrap_list(data)
+    return [
+        u for u in all_users if (u.get("type") or u.get("role") or "").upper() in SCHEDULABLE_ROLES
+    ]
 
-    all_users = _unwrap(res.json())
-    return [u for u in all_users if u.get("type") in SCHEDULABLE_ROLES]
 
-
-async def _get_weekly_forecast(
-    client, backend_url, headers, store_id: str, week_start: datetime
-) -> Dict[int, Dict[int, float]]:
+async def _get_weekly_forecast(client, store_id: str, week_start: datetime) -> Dict[Any, Any]:
     """
     Returns forecast keyed by day-of-week (0=Mon) → hour → predictedQty.
     Falls back to empty dict if unavailable.
     """
-    res = await client.get(
-        f"{backend_url}/api/bi?type=demand-forecast&storeId={store_id}",
-        headers=headers,
+    from ..tools.ops_http import get_json
+
+    status, raw = await get_json(
+        client,
+        "/api/bi",
+        params={"storeId": store_id, "type": "demand-forecast", "horizonDays": 7},
     )
-    if res.status_code != 200:
+    if status != 200:
         return {}
 
-    raw = res.json()
     forecast: Dict[int, Dict[int, float]] = {}
-    items = raw.get("items") or raw.get("forecasts") or (raw if isinstance(raw, list) else [])
+    if isinstance(raw, list):
+        items = raw
+    else:
+        items = (
+            raw.get("items")
+            or raw.get("forecasts")
+            or raw.get("points")
+            or raw.get("content")
+            or []
+        )
 
     for entry in items:
         dow = entry.get("dayOfWeek", 0)
@@ -206,7 +265,7 @@ async def _get_weekly_forecast(
 def _build_draft_shifts(
     store_id: str,
     staff: List[Dict],
-    forecast: Dict[int, Dict[int, float]],
+    forecast: Dict,
     week_start: datetime,
 ) -> List[Dict]:
     """
@@ -237,57 +296,103 @@ def _build_draft_shifts(
                 employee = staff_cycle[staff_index % len(staff_cycle)]
                 staff_index += 1
 
-                from ..runtime.ops_contract import SHIFT_WINDOWS, is_valid_shift_window
+                shift_start = day.replace(hour=slot["startHour"], minute=0, second=0, microsecond=0)
+                shift_end = day.replace(
+                    hour=slot["endHour"] % 24, minute=0, second=0, microsecond=0
+                )
+                if slot["endHour"] == 24:
+                    shift_end = (day + timedelta(days=1)).replace(
+                        hour=0, minute=0, second=0, microsecond=0
+                    )
 
-                window_name = slot["name"].lower()
-                start_s = f"{slot['startHour']:02d}:00"
-                end_s = "23:00" if slot["endHour"] >= 24 else f"{slot['endHour']:02d}:00"
-                if not is_valid_shift_window(start_s, end_s, window_name):
-                    bounds = SHIFT_WINDOWS.get(window_name)
-                    if not bounds:
-                        continue
-                    start_s, end_s = bounds[0], bounds[1]
-                sh, sm = (int(x) for x in start_s.split(":"))
-                eh, em = (int(x) for x in end_s.split(":"))
-                shift_start = day.replace(hour=sh, minute=sm, second=0, microsecond=0)
-                shift_end = day.replace(hour=eh, minute=em, second=0, microsecond=0)
+                role = employee.get("role") or employee.get("type") or "KITCHEN_STAFF"
+                name = employee.get("name") or employee.get("fullName") or employee["id"]
+                start_hh = f"{slot['startHour']:02d}:00"
+                end_hh = "00:00" if slot["endHour"] == 24 else f"{slot['endHour']:02d}:00"
+                date_str = day.strftime("%Y-%m-%d")
+                from ..services.demo_backend import demo_mode
 
                 draft_shifts.append(
                     {
                         "storeId": store_id,
                         "employeeId": employee["id"],
-                        "startTime": shift_start.isoformat(),
-                        "endTime": shift_end.isoformat(),
+                        "userId": employee["id"],
+                        "staffId": employee["id"],
+                        "name": name,
+                        "role": role,
+                        "date": date_str,
+                        "startTime": start_hh if demo_mode() else shift_start.isoformat(),
+                        "endTime": end_hh if demo_mode() else shift_end.isoformat(),
+                        "startAt": shift_start.isoformat(),
+                        "endAt": shift_end.isoformat(),
                         "status": "DRAFT",
                         "slotName": slot["name"],
                         "autoGenerated": True,
-                        "note": (
-                            "Auto-drafted by Shift Optimisation Agent "
-                            f"(demand: {slot_demand:.0f})"
-                        ),
+                        "note": "Auto-drafted by Shift Optimisation "
+                        f"Agent (demand: {slot_demand:.0f})",
                     }
                 )
 
     return draft_shifts
 
 
-async def _notify_managers(client, backend_url, headers, store_id, message):
-    managers_res = await client.get(
-        f"{backend_url}/api/users?type=MANAGER&storeId={store_id}", headers=headers
-    )
-    if managers_res.status_code != 200:
-        return
-    from . import _unwrap
+def _role_label(role: str) -> str:
+    return (role or "STAFF").replace("_", " ").title()
 
-    for manager in _unwrap(managers_res.json()):
-        await client.post(
-            f"{backend_url}/api/notifications",
-            json={
+
+def _hhmm(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if "T" in raw:
+        return raw.split("T", 1)[1][:5]
+    return raw[:5] if len(raw) >= 4 else raw
+
+
+def _shift_line_items(shifts: List[Dict]) -> List[Dict]:
+    rows: List[Dict] = []
+    for s in shifts:
+        name = s.get("name") or s.get("staffName") or s.get("staff_name") or "Staff"
+        role = s.get("role") or s.get("type") or "STAFF"
+        date = str(s.get("date") or "")[:10]
+        start = _hhmm(s.get("startTime") or s.get("start_time") or s.get("startAt"))
+        end = _hhmm(s.get("endTime") or s.get("end_time") or s.get("endAt"))
+        slot = str(s.get("slotName") or s.get("slot") or "")
+        window = " · ".join(p for p in (date, f"{start}–{end}" if start and end else "", slot) if p)
+        rows.append(
+            {
+                "itemName": f"{name} · {_role_label(role)}",
+                "staffName": name,
+                "role": role,
+                "date": date,
+                "startTime": start,
+                "endTime": end,
+                "slotName": slot,
+                "window": window,
+            }
+        )
+    return rows
+
+
+async def _notify_managers(client, store_id, message):
+    from ..tools.ops_http import get_json, post_json, unwrap_list
+
+    status, managers = await get_json(
+        client,
+        "/api/users",
+        params={"type": "MANAGER", "storeId": store_id},
+    )
+    if status != 200:
+        return
+    for manager in unwrap_list(managers):
+        await post_json(
+            client,
+            "/api/notifications",
+            {
                 "userId": manager["id"],
                 "type": "SHIFT_DRAFT_READY",
                 "title": "Next Week's Shifts Drafted",
                 "message": message,
                 "priority": "MEDIUM",
             },
-            headers=headers,
         )

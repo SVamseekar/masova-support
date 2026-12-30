@@ -8,6 +8,9 @@ AI-powered customer support and ops agents for the MaSoVa restaurant platform, b
 
 ## Overview
 
+- **Manager Copilot** (`POST /agent/manager/chat`) handles text and voice, looks up operating procedures and coordinates the seven specialists.
+- **Fleet console** (`GET /console`) shows store activity, proposals and audit history. See [Fleet setup and migration](docs/FLEET.md).
+
 - **Support chat** (`POST /agent/chat`) — JWT-authenticated, tool-using ADK agent (orders, menu, loyalty, complaints, cancel/refund *requests*)
 - **7 ops agents** — demand forecast, inventory reorder, churn, review response, shifts, kitchen coach, dynamic pricing
 - **Human-in-the-loop** — agents **propose** (DRAFT + manager notify); they do not auto-execute prices, POs, or refunds

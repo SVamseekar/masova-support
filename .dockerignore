@@ -8,3 +8,9 @@ tests/
 *.md
 .git/
 docs/
+
+!data/knowledge/*.md
+!src/masova_agent/knowledge/demo/*.md
+data/runs/
+data/proposals/
+data/demo/

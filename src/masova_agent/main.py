@@ -11,7 +11,8 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
+import fastapi
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Body, Request
@@ -68,26 +69,60 @@ async def lifespan(app_instance: FastAPI):
 
     reload_config()
 
+    from .services.demo_backend import demo_mode
+
+    if demo_mode():
+        if os.getenv("DURABLE_STORE", "").lower() in ("firestore", "fs"):
+            raise RuntimeError("Use local storage for demo mode")
+        from pathlib import Path
+        from .services.demo_backend import _db_path
+        from .runtime import run_store
+
+        db_file = Path(_db_path())
+        if not db_file.exists():
+            try:
+                import importlib.util
+
+                seed_path = Path(__file__).resolve().parents[2] / "scripts" / "seed_demo_data.py"
+                spec = importlib.util.spec_from_file_location("seed_demo_data", seed_path)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    mod.seed()
+                    logger.info("Seeded demo database at %s", db_file)
+            except Exception as e:
+                logger.warning("Demo DB missing and seed failed: %s", e)
+        run_store.warn_stale_demo_run_log()
+        try:
+            from .runtime import proposal_store as _proposal_store
+
+            swept = _proposal_store.sweep_stale_open_queue()
+            if swept.get("notify") or swept.get("stale"):
+                logger.info("Swept stale open proposals: %s", swept)
+        except Exception as e:
+            logger.warning("Open-queue proposal sweep skipped: %s", e)
+
     # Start scheduler
     scheduler.start()
     register_jobs()
     logger.info("APScheduler started with %d jobs", len(scheduler.get_jobs()))
 
     # Start RabbitMQ consumer; hold reference so it is not GC'd
-    _review_task = asyncio.create_task(_start_review_consumer())
+    _review_task = None if demo_mode() else asyncio.create_task(_start_review_consumer())
 
     yield
 
     # Shutdown
-    _review_task.cancel()
+    if _review_task:
+        _review_task.cancel()
     scheduler.shutdown(wait=False)
     logger.info("APScheduler stopped")
 
 
 app = FastAPI(
     title="MaSoVa Support Agent",
-    description="AI-powered customer support for MaSoVa restaurant chain.",
-    version="0.3.0",
+    description="MaSoVa customer support, Manager Copilot and store operations agents.",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -179,34 +214,117 @@ async def chat(request: ChatRequest, identity: AgentIdentity = Depends(verify_cu
 # ---------------------------------------------------------------------------
 
 
+class ManagerChatRequest(BaseModel):
+    message: Optional[str] = None
+    sessionId: Optional[str] = None
+    session_id: Optional[str] = None
+    storeId: Optional[str] = None
+    store_id: Optional[str] = None
+    audioBase64: Optional[str] = None
+    mimeType: Optional[str] = None
+
+
+@app.get("/agent/ops-contract")
+def get_ops_contract():
+    """Shared ops invariants for the console (windows, churn, HITL types)."""
+    from .core.ops_contract import public_contract
+
+    return public_contract()
+
+
+@app.post("/agent/manager/chat")
+async def manager_chat(
+    request: ManagerChatRequest, credential=Depends(require_scope("chat:manager"))
+):
+    """Gemini Chat for the store manager (text or Gemini voice). Not a customer route."""
+    from .agents.manager_chat_agent import run_manager_chat
+
+    if request.audioBase64:
+        import base64
+
+        if len(request.audioBase64) > 12_000_000:
+            raise HTTPException(status_code=413, detail="Audio too large")
+        try:
+            base64.b64decode(request.audioBase64, validate=True)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid audio encoding")
+    session_id = request.sessionId or request.session_id or str(uuid.uuid4())
+    store_id = await _validate_store_id(request.storeId or request.store_id)
+    try:
+        return await run_manager_chat(
+            request.message or "",
+            store_id=store_id,
+            session_id=session_id,
+            scopes=tuple(credential.get("scopes", [])),
+            audio_base64=request.audioBase64,
+            mime_type=request.mimeType or "audio/webm",
+        )
+    except Exception as e:
+        logger.error("Manager chat error: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Manager chat unavailable. Please try again.")
+
+
+async def _validate_store_id(store_id: Optional[str]) -> Optional[str]:
+    """
+    Reject a non-empty store_id that isn't a real store, before it reaches
+    proposal/run creation. Empty/None passes through unchanged — that's the
+    existing "run for every store" fleet-wide trigger behavior, not a store
+    reference, so there's nothing to validate.
+    """
+    if not store_id:
+        return store_id
+    from .runtime.store_registry import is_known_store
+
+    if not await is_known_store(store_id):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown store_id '{store_id}'. Call GET "
+            "/agents (or /api/stores) for valid ids.",
+        )
+    return store_id
+
+
+# ---------------------------------------------------------------------------
+# Agent trigger endpoints (internal/ops — scheduler or manager triggered).
+# Gated by a static service API key, not a customer JWT: there is no single
+# customer identity to bind these to.
+# ---------------------------------------------------------------------------
+
+
 @app.post(
     "/agents/demand-forecast/trigger",
     dependencies=[Depends(require_scope("trigger:demand_forecast"))],
 )
-async def trigger_demand_forecast():
+async def trigger_demand_forecast(body: Optional[dict] = Body(None)):
     from .agents.demand_forecasting_agent import run_demand_forecast
 
-    return await run_demand_forecast()
+    payload = body or {}
+    store_id = await _validate_store_id(payload.get("storeId") or payload.get("store_id") or None)
+    return await run_demand_forecast(store_id=store_id)
 
 
 @app.post(
     "/agents/inventory-reorder/trigger",
     dependencies=[Depends(require_scope("trigger:inventory_reorder"))],
 )
-async def trigger_inventory_reorder():
+async def trigger_inventory_reorder(body: Optional[dict] = Body(None)):
     from .agents.inventory_reorder_agent import run_inventory_reorder
 
-    return await run_inventory_reorder()
+    payload = body or {}
+    store_id = await _validate_store_id(payload.get("storeId") or payload.get("store_id") or None)
+    return await run_inventory_reorder(store_id=store_id)
 
 
 @app.post(
     "/agents/churn-prevention/trigger",
     dependencies=[Depends(require_scope("trigger:churn_prevention"))],
 )
-async def trigger_churn_prevention():
+async def trigger_churn_prevention(body: Optional[dict] = Body(None)):
     from .agents.churn_prevention_agent import run_churn_prevention
 
-    return await run_churn_prevention()
+    payload = body or {}
+    store_id = await _validate_store_id(payload.get("storeId") or payload.get("store_id") or None)
+    return await run_churn_prevention(store_id=store_id)
 
 
 @app.post(
@@ -216,6 +334,9 @@ async def trigger_churn_prevention():
 async def trigger_review_response(review_data: dict = Body(...)):
     from .agents.review_response_agent import draft_review_response
 
+    store_id = await _validate_store_id(review_data.get("storeId") or review_data.get("store_id"))
+    if store_id:
+        review_data["storeId"] = store_id
     return await draft_review_response(review_data)
 
 
@@ -223,30 +344,35 @@ async def trigger_review_response(review_data: dict = Body(...)):
     "/agents/shift-optimisation/trigger",
     dependencies=[Depends(require_scope("trigger:shift_optimisation"))],
 )
-async def trigger_shift_opt():
+async def trigger_shift_opt(body: Optional[dict] = Body(None)):
     from .agents.shift_optimisation_agent import run_shift_optimisation
 
-    return await run_shift_optimisation()
+    payload = body or {}
+    store_id = await _validate_store_id(payload.get("storeId") or payload.get("store_id") or None)
+    return await run_shift_optimisation(store_id=store_id)
 
 
 @app.post(
-    "/agents/kitchen-coach/trigger",
-    dependencies=[Depends(require_scope("trigger:kitchen_coach"))],
+    "/agents/kitchen-coach/trigger", dependencies=[Depends(require_scope("trigger:kitchen_coach"))]
 )
-async def trigger_kitchen_coach():
+async def trigger_kitchen_coach(body: Optional[dict] = Body(None)):
     from .agents.kitchen_coach_agent import run_kitchen_coach
 
-    return await run_kitchen_coach()
+    payload = body or {}
+    store_id = await _validate_store_id(payload.get("storeId") or payload.get("store_id") or None)
+    return await run_kitchen_coach(store_id=store_id)
 
 
 @app.post(
     "/agents/dynamic-pricing/trigger",
     dependencies=[Depends(require_scope("trigger:dynamic_pricing"))],
 )
-async def trigger_dynamic_pricing():
+async def trigger_dynamic_pricing(body: Optional[dict] = Body(None)):
     from .agents.dynamic_pricing_agent import run_dynamic_pricing
 
-    return await run_dynamic_pricing()
+    payload = body or {}
+    store_id = await _validate_store_id(payload.get("storeId") or payload.get("store_id") or None)
+    return await run_dynamic_pricing(store_id=store_id)
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +390,9 @@ async def list_action_proposals(
     storeId: Optional[str] = None,
     status: Optional[str] = None,
     agent: Optional[str] = None,
+    type: Optional[str] = None,
     limit: int = 100,
+    includeSideEffects: bool = False,
 ):
     """
     List ActionProposals stored by this service.
@@ -274,10 +402,23 @@ async def list_action_proposals(
     """
     from .runtime import proposal_store
 
+    exclude_side_effects = not includeSideEffects
     return {
         "proposals": proposal_store.list_proposals(
-            store_id=storeId, status=status, agent=agent, limit=limit
-        )
+            store_id=storeId,
+            status=status,
+            agent=agent,
+            type=type,
+            limit=limit,
+            exclude_side_effects=exclude_side_effects,
+        ),
+        "total": proposal_store.count_proposals(
+            store_id=storeId,
+            status=status,
+            agent=agent,
+            type=type,
+            exclude_side_effects=exclude_side_effects,
+        ),
     }
 
 
@@ -287,48 +428,226 @@ async def list_action_proposals(
 )
 async def resolve_action_proposal(proposal_id: str, body: ResolveProposalBody):
     from .runtime import proposal_store
+    from .runtime.proposal_apply import apply_approved_proposal, apply_rejected_proposal
+
+    status_upper = (body.status or "").upper()
+    if status_upper not in ("APPROVED", "REJECTED"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid resolution status '{body.status}'. "
+            "Client can only resolve APPROVED or REJECTED.",
+        )
 
     try:
-        rec = proposal_store.resolve_proposal(proposal_id, body.status, note=body.note or "")
+        rec = proposal_store.resolve_proposal(proposal_id, status_upper, note=body.note or "")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not rec:
         raise HTTPException(status_code=404, detail="proposal not found")
+
+    if rec.get("status") == "APPROVED":
+        applied = apply_approved_proposal(rec)
+        rec["applied"] = applied
+    elif rec.get("status") == "REJECTED":
+        applied = apply_rejected_proposal(rec, note=body.note or "")
+        rec["applied"] = applied
+
     return rec
 
 
-class ManagerChatRequest(BaseModel):
-    message: str
-    session_id: Optional[str] = "default"
-    store_id: Optional[str] = None
+# ---------------------------------------------------------------------------
+# Agent registry — live catalog of the fleet (Phase 1, Fortified Enterprise Fleet)
+# ---------------------------------------------------------------------------
 
 
-@app.post("/agent/manager/chat")
-async def manager_chat(body: ManagerChatRequest, _=Depends(require_scope("chat:manager"))):
-    from .agents.manager_chat_agent import run_manager_chat
-
-    return await run_manager_chat(body.message, body.session_id or "default", body.store_id)
-
-
-@app.get("/agents")
-async def list_agents(_=Depends(require_scope("read:registry"))):
+@app.get("/agents", dependencies=[Depends(require_scope("read:registry"))])
+async def agent_summary():
     from .runtime.wrap import AGENT_ALLOWLISTS
 
     return [{"name": name, "tool_count": len(tools)} for name, tools in AGENT_ALLOWLISTS.items()]
 
 
-@app.get("/agent/runs")
-async def get_runs(limit: int = 100, _=Depends(require_scope("read:runs"))):
+@app.get("/agent/stores", dependencies=[Depends(require_scope("read:registry"))])
+async def console_stores():
+    from .tools.ops_tools import list_stores
+
+    result = await list_stores()
+    if not result.get("ok"):
+        raise HTTPException(status_code=503, detail="Store catalog unavailable")
+    return {"rows": result["stores"]}
+
+
+@app.get("/agent/registry", dependencies=[Depends(require_scope("read:registry"))])
+async def list_agents():
+    """Live agent catalog — every field derived from running code, no static list."""
+    from .runtime.registry import build_registry
+
+    return {"agents": build_registry()}
+
+
+# ---------------------------------------------------------------------------
+# Run history + reasoning traces (Phase 3 observability)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/agent/runs", dependencies=[Depends(require_scope("read:runs"))])
+async def get_runs(limit: int = 100):
     from .runtime import run_store
 
     return run_store.list_runs(limit=limit)
 
 
-@app.get("/agent/runs/{run_id}")
-async def get_run_by_id(run_id: str, _=Depends(require_scope("read:runs"))):
+@app.get("/agent/history", dependencies=[Depends(require_scope("read:runs"))])
+async def list_agent_runs(
+    agent: Optional[str] = None,
+    storeId: Optional[str] = None,
+    limit: int = 100,
+):
     from .runtime import run_store
 
-    run = run_store.get_run(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return run
+    return {
+        "runs": run_store.list_runs(agent=agent, store_id=storeId, limit=limit),
+        "chain_verified": run_store.verify_chain(),
+    }
+
+
+@app.get("/agent/runs/{run_id}", dependencies=[Depends(require_scope("read:runs"))])
+async def get_agent_run(run_id: str):
+    from .runtime import run_store
+
+    rec = run_store.get_run_by_id(run_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="run not found")
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# Demo Console Tables (Allowlisted SQLite Inspection)
+# ---------------------------------------------------------------------------
+
+DEMO_TABLE_ALLOWLIST = {
+    "inventory",
+    "purchase_orders",
+    "purchase_order_items",
+    "menu_items",
+    "customers",
+    "orders",
+    "reviews",
+    "stores",
+    "campaigns",
+    "staff_shifts",
+    "manager_actions",
+}
+
+# Safe, hardcoded ORDER BY clauses — never interpolate request input.
+_DEMO_TABLE_ORDER = {
+    "staff_shifts": "date DESC, start_time ASC",
+    "purchase_orders": "created_at DESC",
+    "campaigns": "created_at DESC",
+    "manager_actions": "created_at DESC",
+    "reviews": "created_at DESC",
+    "orders": "created_at DESC",
+    "inventory": "item_name ASC",
+}
+
+
+@app.get(
+    "/agent/demo/tables/{table}",
+    dependencies=[Depends(require_scope("read:registry"))],
+)
+async def get_demo_table_rows(
+    table: str,
+    limit: int = 50,
+    offset: int = 0,
+    store_id: Optional[str] = None,
+):
+    """Inspect allowlisted SQLite tables for the fleet console."""
+    from .services.demo_backend import _connect, demo_mode, ensure_allowlisted_table
+
+    if not demo_mode():
+        raise HTTPException(status_code=404, detail="demo mode disabled")
+    if table not in DEMO_TABLE_ALLOWLIST:
+        raise HTTPException(status_code=400, detail=f"table '{table}' not in allowlist")
+
+    empty: dict[str, Any] = {
+        "table": table,
+        "store_code": None,
+        "total": 0,
+        "limit": max(1, min(limit, 200)),
+        "offset": offset,
+        "rows": [],
+    }
+
+    conn = _connect()
+    try:
+        ensure_allowlisted_table(conn, table)
+        store_code = None
+        if store_id:
+            srow = conn.execute(
+                "SELECT code FROM stores WHERE id = ? OR code = ?", (store_id, store_id)
+            ).fetchone()
+            if srow:
+                store_code = srow["code"]
+
+        conditions = []
+        args: list[Any] = []
+        # Check if table has store_id column
+        cols = [c[1] for c in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+        if not cols:
+            empty["store_code"] = store_code
+            return empty
+        if store_id and "store_id" in cols:
+            conditions.append("store_id = ?")
+            args.append(store_id)
+        elif store_id and "primary_store_id" in cols:
+            conditions.append("primary_store_id = ?")
+            args.append(store_id)
+        elif store_id and table == "purchase_order_items":
+            conditions.append(
+                "purchase_order_id IN (SELECT id FROM purchase_orders WHERE store_id = ?)"
+            )
+            args.append(store_id)
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        total = conn.execute(f"SELECT COUNT(*) FROM {table} {where_sql}", args).fetchone()[0]
+
+        limit_clamped = max(1, min(limit, 200))
+        order_sql = _DEMO_TABLE_ORDER.get(table) or ""
+        order_clause = f" ORDER BY {order_sql}" if order_sql else ""
+        rows = conn.execute(
+            f"SELECT * FROM {table} {where_sql}{order_clause} LIMIT ? OFFSET ?",
+            args + [limit_clamped, offset],
+        ).fetchall()
+        return {
+            "table": table,
+            "store_code": store_code,
+            "total": total,
+            "limit": limit_clamped,
+            "offset": offset,
+            "rows": [dict(r) for r in rows],
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/console", response_class=fastapi.responses.HTMLResponse)
+async def serve_console():
+    """Serve the in-repo live fleet operations console."""
+    from pathlib import Path
+    from .services.demo_backend import demo_mode
+
+    console_path = Path(__file__).resolve().parent / "static" / "console.html"
+    if not console_path.exists():
+        raise HTTPException(status_code=404, detail="console not found")
+    with open(console_path, "r", encoding="utf-8") as f:
+        html = f.read()
+
+    if demo_mode():
+        from .services.demo_backend import demo_focus_store_id
+
+        from html import escape
+
+        focus_id = escape(demo_focus_store_id(), quote=True)
+        html = html.replace("<body", f'<body data-focus-store-id="{focus_id}"', 1)
+
+    return fastapi.responses.HTMLResponse(content=html)

@@ -64,7 +64,7 @@ class TestNotifyManagersPlainList:
         client.get = AsyncMock(return_value=_resp(200, _managers_list()))
         client.post = AsyncMock(return_value=_resp(201, {}))
 
-        result = await _notify_managers(client, "http://test", {}, "store-1", "test msg", "HIGH")
+        result = await _notify_managers(client, "store-1", "test msg", "HIGH")
         assert result == 2  # both managers notified
 
     @pytest.mark.asyncio
@@ -76,7 +76,7 @@ class TestNotifyManagersPlainList:
         client.get = AsyncMock(return_value=_resp(200, _managers_paginated()))
         client.post = AsyncMock(return_value=_resp(201, {}))
 
-        result = await _notify_managers(client, "http://test", {}, "store-1", "test msg")
+        result = await _notify_managers(client, "store-1", "test msg")
         assert result == 1
 
     @pytest.mark.asyncio
@@ -89,7 +89,7 @@ class TestNotifyManagersPlainList:
         client.post = AsyncMock(return_value=_resp(201, {}))
 
         # Should not raise — void return
-        await _notify_managers(client, "http://test", {}, "store-1", "shifts drafted")
+        await _notify_managers(client, "store-1", "shifts drafted")
         assert client.post.call_count == 2
 
     @pytest.mark.asyncio
@@ -101,7 +101,7 @@ class TestNotifyManagersPlainList:
         client.get = AsyncMock(return_value=_resp(200, _managers_list()))
         client.post = AsyncMock(return_value=_resp(201, {}))
 
-        await _notify_managers(client, "http://test", {}, "store-1", "churn alert")
+        await _notify_managers(client, "store-1", "churn alert")
         assert client.post.call_count == 2
 
     @pytest.mark.asyncio
@@ -113,7 +113,7 @@ class TestNotifyManagersPlainList:
         client.get = AsyncMock(return_value=_resp(200, _managers_list()))
         client.post = AsyncMock(return_value=_resp(201, {}))
 
-        result = await _notify_managers(client, "http://test", {}, "store-1", "kitchen brief")
+        result = await _notify_managers(client, "store-1", "kitchen brief")
         assert result == 2
 
 

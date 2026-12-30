@@ -1,141 +1,591 @@
-"""Manager conversational copilot: read/compute/propose tools over ops agents plus SOP RAG.
+"""Manager Gemini Chat — text + Gemini voice in the MaSoVa AI console.
 
-EXECUTE-tier tools are never registered here — see runtime/policy.py's blocklist.
+Not a customer agent. Auth is the manager API key (chat:manager).
 """
 
 from __future__ import annotations
 
+import base64
+import logging
 from typing import Any, Optional
 
-from masova_agent.knowledge.rag import search_ops_manual as _search_ops_manual_sync
-from masova_agent.runtime.guardrails import screen_input, screen_output
-from masova_agent.runtime.ops_llm import make_ops_llm_runner, ops_prefer_llm
-from masova_agent.runtime import proposal_store
-from masova_agent.tools import ops_tools
-from masova_agent.agents import (
-    churn_prevention_agent,
-    demand_forecasting_agent,
-    dynamic_pricing_agent,
-    inventory_reorder_agent,
-    kitchen_coach_agent,
-    review_response_agent,
-    shift_optimisation_agent,
-)
+logger = logging.getLogger(__name__)
 
-MANAGER_INSTRUCTION = """You are MaSoVa's manager copilot (ops).
+# Process-local multi-turn buffer when Redis is down (Cloud Run single instance).
+_MANAGER_TURNS: dict[str, list[dict[str, str]]] = {}
+_MAX_MANAGER_TURNS = 10
 
-Help managers with inventory, forecasts, staffing, kitchen metrics, pricing,
-churn, reviews, and SOP lookups. Use tools for all numbers. Never claim you
-executed a write — proposals require manager approval. Never call EXECUTE-tier
-tools (none are available).
+
+def _history_for_session(session_id: str) -> list[dict[str, str]]:
+    sid = (session_id or "").strip() or "_anon"
+    return list(_MANAGER_TURNS.get(sid, []))
+
+
+def _append_manager_turn(session_id: str, role: str, text: str) -> None:
+    sid = (session_id or "").strip() or "_anon"
+    turns = _MANAGER_TURNS.setdefault(sid, [])
+    turns.append({"role": role, "text": text})
+    _MANAGER_TURNS[sid] = turns[-_MAX_MANAGER_TURNS:]
+
+
+async def _load_session_history(session_id: str) -> list[dict[str, str]]:
+    """Prefer Redis session history; fall back to process-local dict."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return _history_for_session(sid)
+    try:
+        import os
+        from ..core.redis_session_service import RedisSessionService
+
+        url = os.getenv("REDIS_URL", "")
+        if url:
+            svc = RedisSessionService(url)
+            if getattr(svc, "_use_redis", False):
+                sess = await svc.get_session(
+                    app_name="manager_chat", user_id="manager", session_id=sid
+                )
+                if sess and getattr(sess, "history", None):
+                    hist = [
+                        {"role": t.get("role", "user"), "text": t.get("text", "")}
+                        for t in sess.history
+                    ]
+                    _MANAGER_TURNS[sid] = hist[-_MAX_MANAGER_TURNS:]
+                    return list(_MANAGER_TURNS[sid])
+    except Exception as e:
+        logger.debug("manager session history via Redis skipped: %s", e)
+    return _history_for_session(sid)
+
+
+async def _persist_session_turns(session_id: str, user_text: str, assistant_text: str) -> None:
+    sid = (session_id or "").strip()
+    _append_manager_turn(sid, "user", user_text)
+    _append_manager_turn(sid, "assistant", assistant_text)
+    if not sid:
+        return
+    try:
+        import os
+        from ..core.redis_session_service import RedisSessionService
+
+        url = os.getenv("REDIS_URL", "")
+        if not url:
+            return
+        svc = RedisSessionService(url)
+        if not getattr(svc, "_use_redis", False):
+            return
+        # Ensure session exists then append
+        existing = await svc.get_session(app_name="manager_chat", user_id="manager", session_id=sid)
+        if not existing:
+            await svc.create_session(app_name="manager_chat", user_id="manager", session_id=sid)
+        await svc.append_turn(sid, "user", user_text)
+        await svc.append_turn(sid, "assistant", assistant_text)
+    except Exception as e:
+        logger.debug("manager Redis append skipped: %s", e)
+
+
+MANAGER_INSTRUCTION = """You are MaSoVa AI, sitting with a restaurant regional manager.
+
+Scope — this console only. You answer restaurant fleet operations for the
+focus store: stock, kitchen, demand, shifts, reviews, pricing, churn, proof,
+and what needs the manager's OK. You do not answer cricket, finance, news,
+celebrities, trivia, or anything that is not this project's ops. If the
+question is outside that scope, say you only help with this store's operations
+(one sentence) and stop. Never fill with world knowledge.
+
+You read live store tools, never invent numbers, and never execute prices,
+purchase orders, refunds, or campaigns. The manager approves in this chat.
+
+Voice — write like a person, not a dashboard:
+- Open with the store name (call list_stores if you only have an id). Never lead with a UUID.
+- Never print store ObjectIds, API keys, LLM keys, emails, or phone numbers. Name the store
+(Boulogne, Passy) only.
+- If asked for keys, raw ids, or customer contact data: refuse in one sentence, then offer
+an ops next step. Do not echo the secret.
+- No markdown headings (#, ##, ###). Use real bullets (- ), never a raw asterisk dump.
+- 2–5 short sentences. Then at most three bullets if they help scan. Then one next step.
+- Bold only a number that changes what they do today. Plain language otherwise.
+- Do not recap every metric you fetched. Pick the two or three that matter now.
+
+What “overall store performance” means:
+- compare_store_performance + count_recent_orders + read_kitchen_metrics + list_low_stock.
+- Do not run every specialist unless they asked. Kitchen “today” is last closed service day
+when live tickets are 0.
+- Inventory quantity is SKU reorder_quantity, never the covers forecast.
+
+When they ask about stock, run inventory. Prices or kitchen load → pricing or kitchen tools.
+If you drafted something, say it still needs their OK.
+
+EFFICIENCY: batch tool calls in one turn. Search the ops manual once per distinct question.
 """
 
+MANAGER_TOOLS = [
+    "list_stores",
+    "list_low_stock",
+    "count_active_orders",
+    "count_recent_orders",
+    "get_forecast_snippet",
+    "get_top_items",
+    "compute_pricing_signal",
+    "get_order_context",
+    "read_kitchen_metrics",
+    "read_order_metrics",
+    "notify_managers",
+    "run_inventory_reorder",
+    "run_dynamic_pricing",
+    "run_demand_forecast",
+    "run_churn_prevention",
+    "run_shift_optimisation",
+    "run_kitchen_coach",
+    "run_review_response",
+    "list_pending_proposals",
+    "approve_proposal",
+    "reject_proposal",
+    "compare_store_performance",
+    "search_ops_manual",
+]
 
-async def search_ops_manual(query: str, top_k: int = 3) -> dict[str, Any]:
-    results = _search_ops_manual_sync(query, top_k=top_k)
-    return {"ok": True, "results": results}
+
+async def _call_specialist(fn, store_id: str = "") -> dict[str, Any]:
+    """Call specialist run_*; pass store_id when the signature accepts it (Lane A)."""
+    import inspect
+
+    params = inspect.signature(fn).parameters
+    if "store_id" in params:
+        return await fn(store_id=store_id or None)
+    return await fn()
 
 
-async def list_manager_proposals(
-    store_id: Optional[str] = None,
-    status: Optional[str] = None,
-    agent: Optional[str] = None,
-    limit: int = 50,
-) -> dict[str, Any]:
-    rows = proposal_store.list_proposals(store_id=store_id, status=status, agent=agent, limit=limit)
-    return {"ok": True, "proposals": rows}
+async def run_inventory_reorder_tool(store_id: str = "") -> dict[str, Any]:
+    from .inventory_reorder_agent import run_inventory_reorder
+
+    return await _call_specialist(run_inventory_reorder, store_id)
 
 
-async def resolve_manager_proposal(proposal_id: str, status: str, note: str = "") -> dict[str, Any]:
-    rec = proposal_store.resolve_proposal(proposal_id, status, note=note)
-    if rec is None:
-        return {"ok": False, "error": "proposal not found"}
-    return {"ok": True, "proposal": rec}
+async def run_dynamic_pricing_tool(store_id: str = "") -> dict[str, Any]:
+    from .dynamic_pricing_agent import run_dynamic_pricing
+
+    return await _call_specialist(run_dynamic_pricing, store_id)
 
 
-MANAGER_TOOL_FUNCTIONS: dict[str, Any] = {
-    "list_stores": ops_tools.list_stores,
-    "list_low_stock": ops_tools.list_low_stock,
-    "count_active_orders": ops_tools.count_active_orders,
-    "count_recent_orders": ops_tools.count_recent_orders,
-    "get_forecast_snippet": ops_tools.get_forecast_snippet,
-    "get_top_items": ops_tools.get_top_items,
-    "compute_pricing_signal": ops_tools.compute_pricing_signal,
-    "get_order_context": ops_tools.get_order_context,
-    "read_kitchen_metrics": ops_tools.read_kitchen_metrics,
-    "read_order_metrics": ops_tools.read_order_metrics,
-    "notify_managers": ops_tools.notify_managers,
-    "run_demand_forecast": demand_forecasting_agent.run_demand_forecast,
-    "run_inventory_reorder": inventory_reorder_agent.run_inventory_reorder,
-    "run_churn_prevention": churn_prevention_agent.run_churn_prevention,
-    "run_shift_optimisation": shift_optimisation_agent.run_shift_optimisation,
-    "run_kitchen_coach": kitchen_coach_agent.run_kitchen_coach,
-    "run_dynamic_pricing": dynamic_pricing_agent.run_dynamic_pricing,
-    "run_review_response": review_response_agent.draft_review_response,
-    "list_manager_proposals": list_manager_proposals,
-    "resolve_manager_proposal": resolve_manager_proposal,
-    "search_ops_manual": search_ops_manual,
+async def run_demand_forecast_tool(store_id: str = "") -> dict[str, Any]:
+    from .demand_forecasting_agent import run_demand_forecast
+
+    return await _call_specialist(run_demand_forecast, store_id)
+
+
+async def run_churn_prevention_tool(store_id: str = "") -> dict[str, Any]:
+    from .churn_prevention_agent import run_churn_prevention
+
+    return await _call_specialist(run_churn_prevention, store_id)
+
+
+async def run_shift_optimisation_tool(store_id: str = "") -> dict[str, Any]:
+    from .shift_optimisation_agent import run_shift_optimisation
+
+    return await _call_specialist(run_shift_optimisation, store_id)
+
+
+async def run_kitchen_coach_tool(store_id: str = "") -> dict[str, Any]:
+    from .kitchen_coach_agent import run_kitchen_coach
+
+    return await _call_specialist(run_kitchen_coach, store_id)
+
+
+async def _latest_low_rating_review(store_id: str) -> Optional[dict[str, Any]]:
+    """Load newest rating≤3 review for the store from ops/demo if available."""
+    from .review_response_agent import latest_low_rating_review
+
+    return await latest_low_rating_review(store_id or "")
+
+
+async def run_review_response_tool(store_id: str = "") -> dict[str, Any]:
+    from .review_response_agent import draft_review_response
+
+    review = await _latest_low_rating_review(store_id or "")
+    if not review:
+        return {"ok": False, "error": "no_low_rating_review", "store_id": store_id or ""}
+    return await draft_review_response(review)
+
+
+# Re-export proposal tools for chat + tests (implementation in tools/proposal_tools.py)
+async def list_pending_proposals(store_id: str = "") -> dict[str, Any]:
+    from ..tools.proposal_tools import list_pending_proposals as _list
+
+    return await _list(store_id=store_id)
+
+
+async def approve_proposal(proposal_id: str, note: str = "", store_id: str = "") -> dict[str, Any]:
+    from ..tools.proposal_tools import approve_proposal as _approve
+
+    return await _approve(proposal_id, note=note, store_id=store_id)
+
+
+async def reject_proposal(proposal_id: str, note: str = "", store_id: str = "") -> dict[str, Any]:
+    from ..tools.proposal_tools import reject_proposal as _reject
+
+    return await _reject(proposal_id, note=note, store_id=store_id)
+
+
+_RUN_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {"store_id": {"type": "string"}},
 }
 
-MANAGER_TOOL_NAMES = list(MANAGER_TOOL_FUNCTIONS.keys())
 
+def _manager_llm_runner(tools=None):
+    tools = MANAGER_TOOLS if tools is None else tools
+    from ..runtime.ops_llm import make_ops_llm_runner
+    from ..tools.ops_tools import OPS_TOOL_FUNCTIONS, OPS_TOOL_SCHEMAS
+    from ..knowledge.manual_search import search_ops_manual
 
-def _bind_allowlist() -> None:
-    from masova_agent.runtime.wrap import AGENT_ALLOWLISTS
-
-    AGENT_ALLOWLISTS["manager_chat"] = list(MANAGER_TOOL_NAMES)
-
-
-_bind_allowlist()
-
-
-def _manager_llm_runner():
-    schemas = {
-        name: {
-            "description": f"Manager copilot tool {name}",
-            "parameters": {"type": "object", "properties": {}},
-        }
-        for name in MANAGER_TOOL_NAMES
+    run_fns = {
+        "run_inventory_reorder": run_inventory_reorder_tool,
+        "run_dynamic_pricing": run_dynamic_pricing_tool,
+        "run_demand_forecast": run_demand_forecast_tool,
+        "run_churn_prevention": run_churn_prevention_tool,
+        "run_shift_optimisation": run_shift_optimisation_tool,
+        "run_kitchen_coach": run_kitchen_coach_tool,
+        "run_review_response": run_review_response_tool,
+        "list_pending_proposals": list_pending_proposals,
+        "approve_proposal": approve_proposal,
+        "reject_proposal": reject_proposal,
+    }
+    run_schemas = {
+        "run_inventory_reorder": {
+            "description": "Run the inventory specialist: low "
+            "stock → draft PO for manager approval.",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "run_dynamic_pricing": {
+            "description": "Run the pricing specialist: suggest capped "
+            "price changes, never PATCH the menu.",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "run_demand_forecast": {
+            "description": "Run demand forecasting for the focus "
+            "store (writes forecast proposal only).",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "run_churn_prevention": {
+            "description": "Run churn prevention: draft win-back campaign for manager approval.",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "run_shift_optimisation": {
+            "description": "Run shift optimisation: draft roster for manager approval.",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "run_kitchen_coach": {
+            "description": "Run kitchen coach: draft coaching brief from live kitchen metrics.",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "run_review_response": {
+            "description": "Draft a reply for the latest low-rating "
+            "review at the store (manager approval).",
+            "parameters": _RUN_TOOL_SCHEMA,
+        },
+        "list_pending_proposals": {
+            "description": "List PENDING ActionProposals for a store (HITL queue).",
+            "parameters": {
+                "type": "object",
+                "properties": {"store_id": {"type": "string"}},
+            },
+        },
+        "approve_proposal": {
+            "description": "Approve a PENDING proposal (same path as HTTP resolve). "
+            "Never executes commerce writes beyond apply hooks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+                "required": ["proposal_id"],
+            },
+        },
+        "reject_proposal": {
+            "description": "Reject a PENDING proposal (same path as HTTP resolve).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+                "required": ["proposal_id"],
+            },
+        },
+    }
+    extra_fns = {
+        **{n: OPS_TOOL_FUNCTIONS[n] for n in tools if n in OPS_TOOL_FUNCTIONS},
+        **{name: fn for name, fn in run_fns.items() if name in tools},
+        "search_ops_manual": search_ops_manual,
+    }
+    extra_schemas = {
+        **{n: OPS_TOOL_SCHEMAS[n] for n in tools if n in OPS_TOOL_SCHEMAS},
+        **run_schemas,
+        "search_ops_manual": {
+            "description": (
+                "Search restaurant ops manuals (HACCP, equipment, labour, supplier SLAs). "
+                "SOP text only — never a substitute for live stock or order numbers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "category": {"type": "string"},
+                },
+                "required": ["query"],
+            },
+        },
     }
     return make_ops_llm_runner(
         instruction=MANAGER_INSTRUCTION,
-        tool_names=MANAGER_TOOL_NAMES,
-        tool_functions=MANAGER_TOOL_FUNCTIONS,
-        tool_schemas=schemas,
+        tool_names=list(tools),
+        tool_functions=extra_fns,
+        tool_schemas=extra_schemas,
     )
 
 
-async def run_manager_chat(message: str, session_id: str, store_id: str | None = None) -> dict:
-    screened_text, blocked = screen_input(message)
-    if blocked:
-        return {"reply": "I can't help with that request.", "session_id": session_id}
+async def transcribe_manager_audio(audio_bytes: bytes, mime_type: str = "audio/webm") -> str:
+    """Gemini audio understanding → transcript. Raises if the model is unavailable."""
+    from ..runtime.ops_llm import llm_available, make_genai_client, ops_model_name
+    from google.genai import types as genai_types
 
-    from masova_agent.runtime.wrap import run_ops_agent
+    if not llm_available():
+        raise RuntimeError("LLM_API_KEY_not_configured")
+    client = make_genai_client()
+    import asyncio
 
-    async def _fallback(_req=None):
+    response = await asyncio.to_thread(
+        client.models.generate_content,
+        model=ops_model_name(),
+        contents=[
+            genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part.from_bytes(
+                        data=audio_bytes, mime_type=mime_type or "audio/webm"
+                    ),
+                    genai_types.Part.from_text(
+                        text="Transcribe this manager's spoken request "
+                        "in English. Return only the transcript."
+                    ),
+                ],
+            )
+        ],
+    )
+    text = (getattr(response, "text", None) or "").strip()
+    if not text:
+        raise RuntimeError("empty_transcript")
+    return text
+
+
+def _tts_model_name() -> str:
+    import os
+
+    return (os.getenv("GEMINI_TTS_MODEL") or "gemini-2.5-flash-preview-tts").strip()
+
+
+async def synthesize_manager_reply(text: str) -> dict[str, Any]:
+    """Gemini TTS → {audioBase64, mimeType}. Raises on failure (caller fail-opens)."""
+    import asyncio
+    import os
+    from ..runtime.ops_llm import llm_available, make_genai_client
+    from google.genai import types as genai_types
+
+    spoken = (text or "").strip()
+    if not spoken:
+        raise RuntimeError("empty_tts_text")
+    if not llm_available():
+        raise RuntimeError("LLM_API_KEY_not_configured")
+
+    timeout = int(os.getenv("OPS_LLM_TIMEOUT_SEC", "45"))
+
+    def _generate() -> dict[str, Any]:
+        client = make_genai_client()
+        model = _tts_model_name()
+        # Prefer native audio generation when the SDK/model supports it.
+        config_kwargs: dict[str, Any] = {}
+        try:
+            config_kwargs["response_modalities"] = ["AUDIO"]
+            speech = getattr(genai_types, "SpeechConfig", None)
+            voice = getattr(genai_types, "VoiceConfig", None)
+            prebuilt = getattr(genai_types, "PrebuiltVoiceConfig", None)
+            if speech and voice and prebuilt:
+                config_kwargs["speech_config"] = speech(
+                    voice_config=voice(prebuilt_voice_config=prebuilt(voice_name="Kore"))
+                )
+        except Exception:
+            pass
+        try:
+            config = genai_types.GenerateContentConfig(**config_kwargs)
+        except Exception:
+            config = None
+        if config is not None:
+            response = client.models.generate_content(
+                model=model,
+                contents=spoken[:4000],
+                config=config,
+            )
+        else:
+            response = client.models.generate_content(
+                model=model,
+                contents=spoken[:4000],
+            )
+        # Extract inline audio bytes from candidates/parts
+        audio_bytes: Optional[bytes] = None
+        mime = "audio/mp3"
+        for cand in getattr(response, "candidates", None) or []:
+            content = getattr(cand, "content", None)
+            for part in getattr(content, "parts", None) or []:
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    data = inline.data
+                    if isinstance(data, str):
+                        audio_bytes = base64.b64decode(data)
+                    else:
+                        audio_bytes = bytes(data)
+                    mime = getattr(inline, "mime_type", None) or mime
+                    break
+            if audio_bytes:
+                break
+        if not audio_bytes:
+            raise RuntimeError("empty_tts_audio")
+        return {
+            "audioBase64": base64.b64encode(audio_bytes).decode("ascii"),
+            "mimeType": mime or "audio/mp3",
+        }
+
+    return await asyncio.wait_for(asyncio.to_thread(_generate), timeout=timeout)
+
+
+async def run_manager_chat(
+    message: str,
+    session_id: str = "",
+    store_id: Optional[str] = None,
+    *,
+    scopes: tuple[str, ...] = (),
+    audio_base64: Optional[str] = None,
+    mime_type: str = "audio/webm",
+) -> dict[str, Any]:
+    """Public entry for POST /agent/manager/chat."""
+    from ..runtime.wrap import run_ops_agent
+    from ..runtime.ops_llm import ops_prefer_llm
+    from ..services.demo_backend import demo_focus_store_id, demo_mode
+    from ..runtime.content_screen import screen_input, screen_output, screen_manager_scope
+
+    transcript = ""
+    if audio_base64 and not (message or "").strip():
+        raw = base64.b64decode(audio_base64)
+        transcript = await transcribe_manager_audio(raw, mime_type=mime_type)
+        message = transcript
+    message = (message or "").strip()
+    if not message:
+        return {
+            "reply": "Say or type what you need — inventory, pricing, or a store check.",
+            "sessionId": session_id,
+            "session_id": session_id,
+        }
+
+    if not store_id and demo_mode():
+        store_id = demo_focus_store_id()
+
+    screened = screen_input(message)
+    if not screened.allowed:
+        reply = "I can't run that request."
+        if screened.reason == "secrets_exfil":
+            reply = (
+                "I won't share keys, raw store ids, customer contact details, "
+                "or internal traces. Ask about stock, kitchen, or what needs your OK."
+            )
+        return {
+            "reply": reply,
+            "sessionId": session_id,
+            "session_id": session_id,
+            "transcript": transcript,
+            "blocked": True,
+        }
+
+    scoped = screen_manager_scope(message)
+    if not scoped.allowed:
+        return {
+            "reply": (
+                "I only help with this store's operations — stock, kitchen, demand, "
+                "shifts, reviews, pricing, and what needs your OK."
+            ),
+            "sessionId": session_id,
+            "session_id": session_id,
+            "transcript": transcript,
+            "blocked": True,
+        }
+
+    async def _fallback():
         return {
             "status": "ok",
-            "reply": (
-                "I can help with inventory, forecasts, staffing, kitchen metrics, "
-                "pricing, and SOP lookups. What do you need?"
-            ),
+            "reply": ("I couldn't reach Gemini. Try again or run a specialist from the console."),
             "summary": "manager_chat_fallback",
         }
 
-    prefer = ops_prefer_llm()
-    payload = await run_ops_agent(
+    def permitted(name):
+        if "*" in scopes:
+            return True
+        if name.startswith("run_"):
+            return "trigger:" + name[4:] in scopes
+        if name in ("approve_proposal", "reject_proposal"):
+            return "resolve:proposals" in scopes
+        if name == "list_pending_proposals":
+            return "read:proposals" in scopes
+        return name != "notify_managers"
+
+    tools = [name for name in MANAGER_TOOLS if permitted(name)]
+    history_key = f"manager:{len(store_id or '')}:{store_id or ''}:{session_id}"
+    history = await _load_session_history(history_key)
+    result = await run_ops_agent(
         "manager_chat",
         "chat",
         _fallback,
         store_id=store_id,
-        goal=screened_text[:500],
-        context={"session_id": session_id, "store_id": store_id},
-        llm_runner=_manager_llm_runner() if prefer else None,
-        prefer_llm=prefer,
-        allowed_tools=MANAGER_TOOL_NAMES,
+        goal=screened.redacted_text[:800],
+        context={
+            "store_id": store_id,
+            "session_id": session_id,
+            "message": screened.redacted_text,
+            "history": history,
+        },
+        llm_runner=_manager_llm_runner(tools) if ops_prefer_llm() else None,
+        prefer_llm=ops_prefer_llm(),
+        allowed_tools=tools,
     )
-    reply = str(payload.get("reply") or payload.get("summary") or "").strip()
+
+    reply = str(result.get("reply") or result.get("summary") or "").strip()
     if not reply:
-        fb = await _fallback()
-        reply = str(fb["reply"])
-    return {"reply": screen_output(reply), "session_id": session_id}
+        reply = "Done. Check the thread for any proposal that needs your OK."
+    out_screen = screen_output(reply)
+    reply = out_screen.redacted_text or reply
+    if not out_screen.allowed:
+        reply = "I can't show that reply."
+
+    await _persist_session_turns(history_key, screened.redacted_text, reply)
+
+    runtime = result.get("_runtime") or {}
+    out: dict[str, Any] = {
+        "reply": reply,
+        "sessionId": session_id,
+        "session_id": session_id,
+        "transcript": transcript,
+        "storeId": store_id,
+        "run_id": runtime.get("run_id") or result.get("run_id"),
+        "proposals": runtime.get("proposals") or result.get("proposals") or [],
+        "tools_used": runtime.get("tools_used") or result.get("tools_used") or [],
+        "used_fallback": bool(runtime.get("used_fallback")),
+    }
+    if audio_base64:
+        # Only synthesize a spoken reply for voice requests — a text chat
+        # has nowhere to play audio, so paying for TTS latency/bytes on
+        # every text turn was pure waste.
+        try:
+            audio = await synthesize_manager_reply(reply)
+            if audio.get("audioBase64"):
+                out["audioBase64"] = audio["audioBase64"]
+                out["mimeType"] = audio.get("mimeType") or "audio/mp3"
+        except Exception as e:
+            logger.warning("manager TTS skipped: %s", e)
+    return out

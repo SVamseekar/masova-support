@@ -16,6 +16,14 @@ def _load_keys() -> list[dict]:
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=503, detail="AGENT_API_KEYS is not valid JSON") from exc
         if isinstance(parsed, list):
+            for entry in parsed:
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("key"), str)
+                    or not isinstance(entry.get("scopes"), list)
+                    or not all(isinstance(scope, str) for scope in entry["scopes"])
+                ):
+                    raise HTTPException(status_code=503, detail="Invalid agent key configuration")
             return parsed
         raise HTTPException(status_code=503, detail="AGENT_API_KEYS must be a JSON array")
     legacy = os.getenv("AGENT_TRIGGER_API_KEY")
