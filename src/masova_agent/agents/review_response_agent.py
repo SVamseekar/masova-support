@@ -214,11 +214,35 @@ async def _rule_draft_review_response(review_data: Dict[str, Any]) -> Dict[str, 
                     },
                 )
 
+    from ..runtime.models import ActionProposal
+
+    proposal = ActionProposal(
+        type="DRAFT_REVIEW_REPLY",
+        store_id=str(store_id or ""),
+        agent="review_response",
+        summary=f"{rating}★ review reply · {len(draft_response_text)} chars",
+        rationale=(
+            f"Drafted an empathetic reply for a {rating}★ guest review"
+            + (f" mentioning {', '.join(keywords)}." if keywords else ".")
+        ),
+        payload={
+            "review_id": review_id,
+            "reviewId": review_id,
+            "rating": rating,
+            "reviewText": review_text,
+            "orderedItems": items_str,
+            "draftResponse": draft_response_text,
+            "message": draft_response_text,
+        },
+        requires_approval=True,
+    ).to_dict()
+
     logger.info("Draft response generated for review %s (rating: %d)", review_id, rating)
     return {
         "reviewId": review_id,
         "draftGenerated": True,
         "responseLength": len(draft_response_text),
+        "proposals": [proposal],
     }
 
 

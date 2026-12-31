@@ -116,10 +116,16 @@ async def _forecast_for_store(
 ) -> int:
     """Generate demand forecasts for a single store. Returns count of forecasts written."""
     since = (datetime.now() - timedelta(days=90)).isoformat()
+    from ..services.demo_backend import demo_mode
+
+    params = {"storeId": store_id, "from": since, "status": "DELIVERED,COMPLETED,SERVED"}
+    # The demo defaults to 100 rows, often less than one day of sales.
+    if demo_mode():
+        params["size"] = "5000"
     orders_status, orders = await get_json(
         client,
         "/api/orders",
-        params={"storeId": store_id, "from": since, "status": "DELIVERED,COMPLETED,SERVED"},
+        params=params,
     )
 
     if orders_status != 200:
@@ -155,7 +161,7 @@ async def _forecast_for_store(
     forecast_date = tomorrow.strftime("%Y-%m-%d")
 
     forecasts_written = 0
-    forecast_rows = []
+    forecast_rows: List[Dict[str, Any]] = []
 
     for menu_item_id, day_hour_data in history.items():
         hour_data = day_hour_data.get(tomorrow_dow, {})
@@ -184,7 +190,17 @@ async def _forecast_for_store(
 
             forecast_rows.append(forecast_payload)
 
-    from ..services.demo_backend import demo_mode
+    if forecast_rows:
+        hourly_totals: Dict[int, float] = defaultdict(float)
+        for row in forecast_rows:
+            hourly_totals[int(row["hourSlot"])] += float(row["predictedQuantity"])
+        top_hours = [
+            {"hour": f"{h:02d}:00", "predictedUnits": round(qty, 1)}
+            for h, qty in sorted(hourly_totals.items(), key=lambda kv: kv[1], reverse=True)[:6]
+        ]
+        peak_hour = top_hours[0]["hour"] if top_hours else ""
+        peak_units = top_hours[0]["predictedUnits"] if top_hours else 0
+        total_units = round(sum(hourly_totals.values()), 1)
 
     if forecast_rows and not demo_mode():
         proposals.append(
@@ -193,7 +209,23 @@ async def _forecast_for_store(
                 "store_id": store_id,
                 "type": "WRITE_FORECAST",
                 "summary": f"Forecast for {len(forecast_rows)} slots",
-                "payload": {"forecasts": forecast_rows, "count": len(forecast_rows)},
+                "rationale": (
+                    f"Projected {total_units:.0f} total item units for {forecast_date}"
+                    + (f", peaking at {peak_hour} ({peak_units:.0f} units)." if peak_hour else ".")
+                ),
+                "payload": {
+                    "forecastDate": forecast_date,
+                    "forecasts": forecast_rows,
+                    "count": len(forecast_rows),
+                    "totalPredictedUnits": total_units,
+                    "peakHour": peak_hour,
+                    "peakUnits": peak_units,
+                    "topHours": top_hours,
+                    "message": (
+                        f"{len(forecast_rows)} item-hour forecast slots for {forecast_date} "
+                        f"({total_units:.0f} projected units; peak at {peak_hour})."
+                    ),
+                },
             }
         )
         return len(forecast_rows)
@@ -209,6 +241,34 @@ async def _forecast_for_store(
         )
         if write_status in (200, 201):
             forecasts_written = len(forecast_rows)
+            proposals.append(
+                {
+                    "agent": "demand_forecast",
+                    "store_id": store_id,
+                    "type": "WRITE_FORECAST",
+                    "summary": f"Demand forecast · {forecasts_written} slots · {forecast_date}",
+                    "rationale": (
+                        f"Projected {total_units:.0f} total item units for {forecast_date}"
+                        + (
+                            f", peaking at {peak_hour} ({peak_units:.0f} units)."
+                            if peak_hour
+                            else "."
+                        )
+                    ),
+                    "payload": {
+                        "forecastDate": forecast_date,
+                        "count": forecasts_written,
+                        "totalPredictedUnits": total_units,
+                        "peakHour": peak_hour,
+                        "peakUnits": peak_units,
+                        "topHours": top_hours,
+                        "message": (
+                            f"{forecasts_written} item-hour forecast slots for {forecast_date} "
+                            f"({total_units:.0f} projected units; peak at {peak_hour})."
+                        ),
+                    },
+                }
+            )
         else:
             logger.warning(
                 "Failed to write forecasts for store %s: %s",

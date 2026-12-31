@@ -95,31 +95,54 @@ async def _rule_run_kitchen_coach(scope_store_id: Optional[str] = None) -> Dict[
 
     stores_processed = 0
     notifications_sent = 0
+    proposals: List[Dict[str, Any]] = []
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         stores = await _get_stores(client)
         from ..tools.ops_http import focus_store_list
         from ..services.demo_backend import demo_focus_store_id, demo_mode
+        from ..runtime.models import ActionProposal
 
         scope = scope_store_id or (demo_focus_store_id() if demo_mode() else None)
         stores = focus_store_list(stores, scope)
 
         for store in stores:
             store_id = store["id"]
+            store_name = store.get("name", store_id)
             metrics = await _get_today_metrics(client, store_id)
 
             if metrics is None:
                 logger.warning("Kitchen Coach: no metrics for store %s", store_id)
                 continue
 
-            brief = _build_brief(store.get("name", store_id), metrics)
+            brief = _build_brief(store_name, metrics)
             tip = _pick_tip(metrics, store_id)
-            full_message = f"{brief}\n\n💡 Tip: {tip}"
+            full_message = f"{brief}\n\nTip: {tip}"
 
             # Notify managers
             count = await _notify_managers(client, store_id, full_message)
             notifications_sent += count
             stores_processed += 1
+            if count > 0:
+                avg_prep = metrics.get("avg_prep_minutes") or 0
+                prep_note = f" · {avg_prep:.1f} min avg prep" if avg_prep else ""
+                proposals.append(
+                    ActionProposal(
+                        type="DRAFT_KITCHEN_BRIEF",
+                        store_id=store_id,
+                        agent="kitchen_coach",
+                        summary=f"Kitchen brief · {metrics['ticket_count']} orders{prep_note}",
+                        rationale=tip,
+                        payload={
+                            "storeName": store_name,
+                            "brief": brief,
+                            "tip": tip,
+                            "message": full_message,
+                            "metrics": metrics,
+                        },
+                        requires_approval=True,
+                    ).to_dict()
+                )
             logger.info("Kitchen Coach brief sent for store %s: %d notifications", store_id, count)
 
     logger.info(
@@ -131,6 +154,7 @@ async def _rule_run_kitchen_coach(scope_store_id: Optional[str] = None) -> Dict[
         "status": "ok",
         "stores_processed": stores_processed,
         "notifications_sent": notifications_sent,
+        "proposals": proposals,
         "generated_at": datetime.now().isoformat(),
     }
 

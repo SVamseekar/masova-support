@@ -9,6 +9,8 @@ import base64
 import logging
 from typing import Any, Optional
 
+from ..runtime.models import LlmRunnerFn
+
 logger = logging.getLogger(__name__)
 
 # Process-local multi-turn buffer when Redis is down (Cloud Run single instance).
@@ -473,6 +475,7 @@ async def run_manager_chat(
     store_id: Optional[str] = None,
     *,
     scopes: tuple[str, ...] = (),
+    offline_runner: Optional[LlmRunnerFn] = None,
     audio_base64: Optional[str] = None,
     mime_type: str = "audio/webm",
 ) -> dict[str, Any]:
@@ -481,6 +484,9 @@ async def run_manager_chat(
     from ..runtime.ops_llm import ops_prefer_llm
     from ..services.demo_backend import demo_focus_store_id, demo_mode
     from ..runtime.content_screen import screen_input, screen_output, screen_manager_scope
+
+    if offline_runner is not None and not demo_mode():
+        raise ValueError("Offline runners require demo mode")
 
     transcript = ""
     if audio_base64 and not (message or "").strip():
@@ -560,8 +566,8 @@ async def run_manager_chat(
             "message": screened.redacted_text,
             "history": history,
         },
-        llm_runner=_manager_llm_runner(tools) if ops_prefer_llm() else None,
-        prefer_llm=ops_prefer_llm(),
+        llm_runner=offline_runner or (_manager_llm_runner(tools) if ops_prefer_llm() else None),
+        prefer_llm=offline_runner is not None or ops_prefer_llm(),
         allowed_tools=tools,
     )
 

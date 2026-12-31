@@ -312,7 +312,8 @@ def get(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
 
         # 5. Orders list (with filtering by storeId, status, customerId, from)
         if clean_path in ("/orders", "/api/orders"):
-            refresh_live_kitchen_timestamps(conn)
+            if os.getenv("DEMO_SERVICE_CLOCK") != "1":
+                refresh_live_kitchen_timestamps(conn)
             conditions = []
             args = []
 
@@ -556,7 +557,8 @@ def get(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             "/api/analytics/orders",
             "/analytics/orders",
         ):
-            refresh_live_kitchen_timestamps(conn)
+            if os.getenv("DEMO_SERVICE_CLOCK") != "1":
+                refresh_live_kitchen_timestamps(conn)
             store_id = params.get("storeId", "")
             metric_type = str(params.get("type") or "kitchen-metrics").lower()
             if metric_type in ("daily-counts", "daily-series", "order-series"):

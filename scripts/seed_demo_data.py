@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS order_items (
     unit_price REAL NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS demo_order_lines ON order_items(order_id);
+
 CREATE TABLE IF NOT EXISTS purchase_orders (
     id TEXT PRIMARY KEY,
     store_id TEXT NOT NULL REFERENCES stores(id),

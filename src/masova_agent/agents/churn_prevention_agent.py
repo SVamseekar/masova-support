@@ -72,11 +72,13 @@ async def _rule_run_churn_prevention(scope_store_id: Optional[str] = None) -> Di
 
     campaigns_created = 0
     customers_targeted = 0
+    proposals: List[Dict[str, Any]] = []
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         stores = await _get_stores(client)
         from ..tools.ops_http import focus_store_list
         from ..services.demo_backend import demo_focus_store_id, demo_mode
+        from ..runtime.models import ActionProposal
 
         scope = scope_store_id or (demo_focus_store_id() if demo_mode() else None)
         stores = focus_store_list(stores, scope)
@@ -114,10 +116,36 @@ async def _rule_run_churn_prevention(scope_store_id: Optional[str] = None) -> Di
 
             from ..tools.ops_http import post_json
 
-            status, _ = await post_json(client, "/api/campaigns", campaign_payload)
+            status, resp_body = await post_json(client, "/api/campaigns", campaign_payload)
 
             if status in (200, 201):
                 campaigns_created += 1
+                campaign_id = resp_body.get("id") if isinstance(resp_body, dict) else None
+                proposals.append(
+                    ActionProposal(
+                        type="DRAFT_CHURN_CAMPAIGN",
+                        store_id=store_id,
+                        agent="churn_prevention",
+                        summary=(
+                            f"Win-back campaign · {len(churned_customers)} guests · "
+                            f"{RECOVERY_DISCOUNT_PERCENT}% off"
+                        ),
+                        rationale=(
+                            f"{len(churned_customers)} repeat guests have not ordered in "
+                            f"{CHURN_WINDOW_DAYS}+ days. Approve to schedule this draft campaign."
+                        ),
+                        payload={
+                            "campaign_id": campaign_id,
+                            "name": campaign_payload["name"],
+                            "discountPercent": RECOVERY_DISCOUNT_PERCENT,
+                            "audienceCount": len(churned_customers),
+                            "expiresInDays": 7,
+                            "featuredItems": top_item_names,
+                            "message": campaign_payload["message"],
+                        },
+                        requires_approval=True,
+                    ).to_dict()
+                )
                 await _notify_managers(
                     client,
                     store_id,
@@ -132,7 +160,11 @@ async def _rule_run_churn_prevention(scope_store_id: Optional[str] = None) -> Di
         campaigns_created,
         customers_targeted,
     )
-    return {"campaigns_created": campaigns_created, "customers_targeted": customers_targeted}
+    return {
+        "campaigns_created": campaigns_created,
+        "customers_targeted": customers_targeted,
+        "proposals": proposals,
+    }
 
 
 async def _find_churned_customers(
