@@ -76,6 +76,10 @@ jobs:
         # exists on the ADK 1.28-1.35 line. Only reachable when inbound W3C trace context is
         # extracted; this service does not install request-tracing instrumentation or expose an
         # MCP server. Remove once google-adk allows opentelemetry-api>=1.45.2.
+        # CVE-2026-18236 (google-adk <2.5.0, request_confirmation.py continuation forgery):
+        # fixed only in google-adk 2.5.0 (major upgrade requiring google-genai 2.x). This service
+        # does not use ADK ToolConfirmation / request_confirmation; all HITL approvals use
+        # server-side ProposalStore + scoped HTTP routes. Remove when upgrading to ADK 2.5+.
         run: >
           pip-audit -r requirements.txt --progress-spinner off
           --ignore-vuln PYSEC-2026-161
@@ -85,3 +89,4 @@ jobs:
           --ignore-vuln PYSEC-2026-249
           --ignore-vuln CVE-2026-114603
           --ignore-vuln CVE-2026-126360
+          --ignore-vuln CVE-2026-18236
