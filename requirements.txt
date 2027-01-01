@@ -8,8 +8,8 @@ google-adk>=1.28.1,<1.36
 fastapi>=0.124.1
 uvicorn[standard]>=0.54.0
 google-genai>=1.72.0,<2
-httpx>=0.28.1
-python-dotenv>=1.2.3
+httpx>=0.29.0
+python-dotenv>=1.2.5
 pyjwt>=2.15.0
 
 # Google Cloud Dependencies (installed automatically by google-adk)
@@ -20,7 +20,7 @@ googleapis-common-protos>=1.75.3
 
 google-cloud-firestore>=2.21.0,<3
 redis==5.3.1
-apscheduler==3.11.3
+apscheduler==3.11.4
 aio-pika==9.4.1
 
 # Optional: Development Dependencies
