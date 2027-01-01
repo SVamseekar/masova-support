@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from typing import Any, Optional
 
 from .audit import AuditLogger
@@ -18,12 +19,13 @@ from .models import (
     AgentRunRequest,
     AgentRunResult,
     RiskTier,
+    ToolCallStep,
 )
 from .policy import PolicyEngine
 from . import proposal_store
 from . import metrics
 from . import run_store
-from . import circuit
+from .circuit import allow_llm, record_failure, record_success
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,9 @@ def get_runtime() -> "AgentRuntime":
 def reset_runtime_for_tests() -> None:
     global _runtime
     _runtime = None
+    from .circuit import reset_for_tests as reset_circuit
+
+    reset_circuit()
 
 
 class AgentRuntime:
@@ -57,9 +62,22 @@ class AgentRuntime:
         started = time.perf_counter()
         allowed = self.policy.filter_allowlist(request.allowed_tools)
         request.allowed_tools = allowed
+        run_id = str(uuid.uuid4())
+        request.run_id = run_id
+        run_store.upsert_run(
+            {
+                "run_id": run_id,
+                "agent": request.agent_name,
+                "status": "running",
+                "store_id": request.store_id,
+                "trigger_type": request.trigger_type,
+                "reasoning_trace": [],
+            }
+        )
 
         used_fallback = False
         tools_used: list[str] = []
+        reasoning_trace: list[ToolCallStep] = []
         proposals: list[ActionProposal] = []
         output: dict[str, Any] = {}
         summary = ""
@@ -68,29 +86,29 @@ class AgentRuntime:
 
         try:
             llm_result: dict[str, Any] | None = None
-            if request.prefer_llm and request.llm_runner is not None:
-                if not circuit.allow_llm(request.agent_name):
-                    logger.info("LLM circuit open for %s — using fallback", request.agent_name)
+            try_llm = (
+                request.prefer_llm
+                and request.llm_runner is not None
+                and allow_llm(request.agent_name)
+            )
+            if try_llm:
+                try:
+                    llm_result = await self._call_maybe_async(request.llm_runner, request)
+                    record_success(request.agent_name)
+                except Exception as e:
+                    logger.warning(
+                        "LLM path failed for %s: %s — using fallback",
+                        request.agent_name,
+                        e,
+                    )
                     llm_result = None
-                    error = "llm_failed:circuit_open"
-                else:
-                    try:
-                        llm_result = await self._call_maybe_async(request.llm_runner, request)
-                        circuit.record_success(request.agent_name)
-                    except Exception as e:
-                        if str(e) != "circuit_open":
-                            circuit.record_failure(request.agent_name)
-                        logger.warning(
-                            "LLM path failed for %s: %s — using fallback",
-                            request.agent_name,
-                            e,
-                        )
-                        llm_result = None
-                        error = f"llm_failed:{type(e).__name__}"
+                    error = f"llm_failed:{type(e).__name__}"
+                    record_failure(request.agent_name)
 
             if llm_result is not None:
                 output = dict(llm_result)
                 tools_used = list(output.pop("tools_used", []) or [])
+                reasoning_trace = self._extract_trace(output.pop("reasoning_trace", []))
                 proposals = self._extract_proposals(output)
                 summary = str(output.get("summary") or output.get("status") or "llm_ok")
             elif request.fallback is not None:
@@ -100,6 +118,7 @@ class AgentRuntime:
                     fb = {"result": fb}
                 output = dict(fb)
                 tools_used = list(output.pop("tools_used", []) or [])
+                reasoning_trace = self._extract_trace(output.pop("reasoning_trace", []))
                 proposals = self._extract_proposals(output)
                 # Rule agents often return status/ok fields without proposal objects
                 if not proposals:
@@ -120,7 +139,15 @@ class AgentRuntime:
                 summary = "Agent run failed: no LLM runner and no fallback"
 
             proposals = self.policy.validate_proposals(proposals)
+            if request.store_id:
+                proposals = [
+                    p for p in proposals if not p.store_id or p.store_id == request.store_id
+                ]
+            # Notifications are not manager decision cards — keep them off the HITL queue.
+            proposals = [p for p in proposals if not proposal_store.is_side_effect(p.to_dict())]
             # Never allow raw execute payloads through; normalize + persist
+            kept_ids: set[str] = set()
+            review_id = ""
             for p in proposals:
                 if not p.requires_approval:
                     p.requires_approval = True
@@ -130,10 +157,34 @@ class AgentRuntime:
                     p.agent = request.agent_name
                 if not p.store_id and request.store_id:
                     p.store_id = request.store_id
+                # Stamp run_id so consoles can filter "this run" proposals
+                payload = dict(p.payload or {})
+                payload.setdefault("run_id", run_id)
+                p.payload = payload
+                if p.type == "DRAFT_REVIEW_REPLY" and not review_id:
+                    review_id = str(payload.get("review_id") or payload.get("reviewId") or "")
                 try:
-                    proposal_store.save_proposal(p)
+                    rec = p.to_dict()
+                    rec["run_id"] = run_id
+                    proposal_store.save_proposal(rec)
+                    kept_ids.add(str(p.proposal_id))
                 except Exception as pe:
                     logger.warning("proposal persist failed: %s", pe)
+            # Scheduled runs can cover multiple stores. Retire only replaced snapshots.
+            updated_stores = {p.store_id for p in proposals if str(p.proposal_id) in kept_ids}
+            for updated_store in updated_stores:
+                if not updated_store:
+                    continue
+                try:
+                    proposal_store.supersede_stale_pending(
+                        store_id=updated_store,
+                        agent=request.agent_name,
+                        keep_ids=kept_ids,
+                        keep_run_id=run_id,
+                        review_id=review_id,
+                    )
+                except Exception as se:
+                    logger.warning("proposal supersede failed: %s", se)
 
         except Exception as e:
             logger.exception("AgentRuntime unhandled error for %s", request.agent_name)
@@ -151,24 +202,13 @@ class AgentRuntime:
             summary=summary,
             proposals=proposals,
             tools_used=tools_used,
+            reasoning_trace=reasoning_trace,
             output=output,
+            run_id=run_id,
             error=error,
             latency_ms=latency_ms,
         )
-        audit_record = self.audit.log_run(result)
-        try:
-            run_store.append_run(
-                {
-                    "agent": audit_record.get("agent"),
-                    "trigger": audit_record.get("trigger_type"),
-                    "store_id": audit_record.get("store_id"),
-                    "summary": audit_record.get("summary"),
-                    "run_id": audit_record.get("run_id"),
-                    "status": audit_record.get("status"),
-                }
-            )
-        except Exception as re:
-            logger.warning("run_store append failed: %s", re)
+        self.audit.log_run(result)
         metrics.record_run(
             agent=result.agent_name,
             used_fallback=result.used_fallback,
@@ -200,6 +240,25 @@ class AgentRuntime:
                 out.append(ActionProposal.from_dict(item))
         return out
 
+    def _extract_trace(self, raw: list[Any]) -> list[ToolCallStep]:
+        out: list[ToolCallStep] = []
+        for i, item in enumerate(raw or []):
+            if isinstance(item, ToolCallStep):
+                out.append(item)
+            elif isinstance(item, dict):
+                out.append(
+                    ToolCallStep(
+                        index=item.get("index", i),
+                        tool_name=str(item.get("tool_name") or item.get("tool") or ""),
+                        args=dict(item.get("args") or {}),
+                        result_status=str(item.get("result_status") or "ok"),
+                        result_summary=str(item.get("result_summary") or "")[:500],
+                        duration_ms=float(item.get("duration_ms") or 0.0),
+                        at=str(item.get("at") or ""),
+                    )
+                )
+        return out
+
     def _proposals_from_rule_output(
         self,
         agent_name: str,
@@ -222,10 +281,13 @@ class AgentRuntime:
         count_keys = (
             "pos_drafted",
             "campaigns_drafted",
+            "campaigns_created",
             "suggestions_sent",
             "briefs_sent",
+            "notifications_sent",
             "shifts_drafted",
             "forecasts_written",
+            "forecasts",
             "drafts_created",
         )
         count = 0
@@ -233,36 +295,24 @@ class AgentRuntime:
             if isinstance(output.get(k), int) and output[k] > 0:
                 count = output[k]
                 break
-        if count <= 0 and output.get("status") not in ("ok", None):
+        if count <= 0 and output.get("draftGenerated") is True:
+            count = 1
+        if count <= 0:
             return []
-        if count <= 0 and not any(k in output for k in count_keys):
-            # Still record a single summary proposal when run succeeded with empty counters
-            if output.get("error"):
-                return []
-            return [
-                ActionProposal(
-                    type=ptype,
-                    store_id=store_id or "",
-                    agent=agent_name,
-                    summary=f"{agent_name} completed via rule fallback",
-                    rationale=str(output.get("summary") or output),
-                    payload={"source": "rule_fallback", "output_keys": list(output.keys())},
-                )
-            ]
-        proposals = []
-        for i in range(max(count, 1) if count else 0):
-            proposals.append(
-                ActionProposal(
-                    type=ptype,
-                    store_id=store_id or "",
-                    agent=agent_name,
-                    summary=f"{agent_name} proposal {i + 1}/{count}",
-                    rationale="Generated by rule-based fallback; manager approval required.",
-                    payload={
-                        "source": "rule_fallback",
-                        "index": i,
-                        "agent_output": {k: output[k] for k in count_keys if k in output},
-                    },
-                )
+        # One manager card — never explode counters (e.g. suggestions_sent=24) into N empty cards.
+        return [
+            ActionProposal(
+                type=ptype,
+                store_id=store_id or "",
+                agent=agent_name,
+                summary=str(
+                    output.get("summary") or f"{agent_name}: {count} action(s) need review"
+                ),
+                rationale="Generated by rule-based fallback; manager approval required.",
+                payload={
+                    "source": "rule_fallback",
+                    "count": count,
+                    "agent_output": {k: output[k] for k in count_keys if k in output},
+                },
             )
-        return proposals
+        ]

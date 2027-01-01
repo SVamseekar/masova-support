@@ -33,3 +33,17 @@ async def test_run_manager_chat_multi_turn_persists_session(monkeypatch):
     r1 = await run_manager_chat("hello", session_id="sess2")
     r2 = await run_manager_chat("what did I just say?", session_id="sess2")
     assert r1["session_id"] == r2["session_id"] == "sess2"
+
+
+@pytest.mark.asyncio
+async def test_offline_runner_only_in_demo(monkeypatch):
+    async def offline(request):
+        assert request.store_id == "s1"
+        assert "approve_proposal" not in request.allowed_tools
+        return {"reply": "Checked the kitchen", "status": "ok"}
+
+    with pytest.raises(ValueError, match="demo mode"):
+        await run_manager_chat("kitchen", store_id="s1", offline_runner=offline)
+    monkeypatch.setenv("DEMO_MODE", "true")
+    result = await run_manager_chat("kitchen", store_id="s1", offline_runner=offline)
+    assert result["reply"] == "Checked the kitchen"

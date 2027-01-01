@@ -11,6 +11,9 @@ USER masova
 
 # Copy only application source (not tests/docs)
 COPY --chown=masova:masova src/ src/
+COPY --chown=masova:masova data/knowledge/ data/knowledge/
+COPY --chown=masova:masova scripts/seed_demo_data.py scripts/seed_demo_data.py
+ENV PYTHONPATH=/app/src
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()" || exit 1

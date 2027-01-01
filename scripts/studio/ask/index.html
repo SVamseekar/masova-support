@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MaSoVa</title>
+    <link rel="icon" href="symbol.svg" />
+    <link rel="stylesheet" href="ask.css?v=11" />
+    <link rel="stylesheet" href="live.css?v=11" />
+  </head>
+  <body>
+    <header></header>
+    <main>
+      <div id="stage">
+        <div id="offline" hidden role="alert"></div>
+        <div id="start">
+          <canvas width="960" height="520" aria-hidden="true"></canvas>
+          <h1></h1>
+        </div>
+        <section id="thread" role="log" aria-label="Conversation"></section>
+        <div id="dock">
+          <form>
+            <textarea
+              aria-label="Message MaSoVa"
+              rows="1"
+              maxlength="450"
+              required
+            ></textarea>
+            <div id="tools"></div>
+          </form>
+          <div id="ideas"></div>
+        </div>
+      </div>
+    </main>
+    <footer></footer>
+    <dialog aria-labelledby="title"><div id="sheet"></div></dialog>
+    <div id="notice" role="status"></div>
+    <script type="module" src="ask.js?v=11"></script>
+  </body>
+</html>

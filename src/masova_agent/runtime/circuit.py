@@ -53,3 +53,6 @@ def allow_llm(agent: str) -> bool:
         _half_open_pending[agent] = True
         return True
     return False
+
+
+reset_for_tests = _reset_for_tests

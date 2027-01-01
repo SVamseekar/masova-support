@@ -16,6 +16,7 @@ Two distinct trust boundaries:
 """
 
 import contextvars
+import hmac
 import logging
 import os
 from dataclasses import dataclass
@@ -128,7 +129,7 @@ async def verify_trigger_api_key(x_agent_api_key: str = Header(default="")) -> N
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Agent trigger endpoints are not configured (AGENT_TRIGGER_API_KEY unset)",
         )
-    if not x_agent_api_key or x_agent_api_key != expected:
+    if not x_agent_api_key or not hmac.compare_digest(x_agent_api_key, expected):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing API key"
         )
